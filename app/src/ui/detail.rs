@@ -942,11 +942,16 @@ fn trim_bar(r: &Recording, l: &Look, t: &crate::trim::Trim, wave: El, [w, h]: [f
     let shade = l.card.alpha(0.74);
     let band = |x: f32, bw: f32| el().pin(Some(x), Some(0.0), None, None).size(bw.max(0.0), h).fill(shade).inert();
     let saving = t.saving.is_some();
+    let cursor = match (saving, t.marking.is_some()) {
+        (true, _) => rune::Cursor::Default,
+        (false, true) => rune::Cursor::Crosshair,
+        (false, false) => rune::Cursor::Pointer,
+    };
     let mut bar = el()
         .key("detail-wave")
         .w_full()
         .h(h)
-        .cursor(if saving { rune::Cursor::Default } else { rune::Cursor::Pointer })
+        .cursor(cursor)
         .role("slider")
         .label("Trim")
         .a11y_value(format!(
@@ -963,7 +968,7 @@ fn trim_bar(r: &Recording, l: &Look, t: &crate::trim::Trim, wave: El, [w, h]: [f
             format::spoken(time),
         ))
         .range_value(time, 0.0, r.seconds.max(0.001))
-        .help("Drag the yellow ends, or press I and O at the playhead. Drag across a part, then press ⌫ to cut it out.")
+        .help("Drag the yellow ends, or press I and O at the playhead. To cut a part out, drag across it, or press X and click where it starts and where it ends (or press Return at the playhead for each), then press ⌫.")
         .child(wave)
         .child(band(0.0, sx))
         .child(band(ex, w - ex));
@@ -972,6 +977,13 @@ fn trim_bar(r: &Recording, l: &Look, t: &crate::trim::Trim, wave: El, [w, h]: [f
         bar = bar
             .on_step(move |s: &mut State, by: i32, _| s.skip(&step_id, by as f64 * NUDGE))
             .on_drag(move |s: &mut State, d: &mut Drag, _| s.trim_drag(&id, None, d.phase, [d.x, d.start_x, d.dx, d.w], d.cancelled()));
+        // Marking, where a click would mark follows the pointer.
+        if t.marking.is_some() {
+            let (over_id, left_id) = (r.id.clone(), r.id.clone());
+            bar = bar
+                .on_pointer_move_local(move |s: &mut State, p, _| s.trim_over(&over_id, Some([p.x, p.w])))
+                .on_hover_change(move |s: &mut State, inside, _| if !inside { s.trim_over(&left_id, None) });
+        }
     }
     // Each part cut: dimmed, its edges marked, the scissors in it where there's room.
     for (a, b) in t.edit.cuts_shown() {
@@ -996,6 +1008,27 @@ fn trim_bar(r: &Recording, l: &Look, t: &crate::trim::Trim, wave: El, [w, h]: [f
     bar = bar
         .child(el().pin(Some(sx), Some(0.0), None, None).size((ex - sx).max(HANDLE * 2.0), h).border(2.0, yellow).radius(5.0).inert())
         .child(el().pin(Some((px(time) - 1.0).clamp(0.0, (w - 2.0).max(0.0))), Some(0.0), None, None).size(2.0, h).radius(1.0).fill(k.c.text_strong).inert());
+    // Marking: where the part starts, once marked, a flag at its top, over the playhead a click
+    // brings there, and the part as far as the pointer; before that, where a click would mark.
+    let mark = |x: f32, alpha: f32| {
+        let x = x.clamp(1.0, (w - 1.0).max(1.0));
+        el().pin(Some(x - 4.0), Some(0.0), None, None)
+            .size(8.0, h)
+            .inert()
+            .child(el().pin(Some(3.0), Some(0.0), None, None).size(2.0, h).radius(1.0).fill(yellow.alpha(alpha)))
+            .child(el().pin(Some(0.0), Some(0.0), None, None).size(8.0, 6.0).radius(2.0).fill(yellow.alpha(alpha)))
+    };
+    match (t.marking, t.over) {
+        (Some(Some(a)), over) => {
+            if let Some(o) = over {
+                let (ax, bx) = (px(a.min(o)), px(a.max(o)));
+                bar = bar.child(el().pin(Some(ax), Some(0.0), None, None).size((bx - ax).max(1.0), h).fill(yellow.alpha(0.14)).border(1.0, yellow.alpha(0.5)).radius(3.0).inert());
+            }
+            bar = bar.child(mark(px(a), 1.0));
+        }
+        (Some(None), Some(o)) => bar = bar.child(mark(px(o), 0.6)),
+        _ => {}
+    }
     // The handles, over all of it, each moving its end as far as it's dragged.
     let handle = |start: bool| {
         let x = if start { sx } else { (ex - HANDLE).max(sx + HANDLE) };
@@ -1028,6 +1061,13 @@ fn trim_actions(l: &Look, t: &crate::trim::Trim) -> El {
     let saving = t.saving;
     let button = |label: &str, variant: ButtonVariant, help: &str| Button::new(label.to_owned()).variant(variant).control_size(ControlSize::Regular).help(help.to_owned());
     let status = match (saving, t.chosen) {
+        (None, _) if t.marking.is_some() => {
+            let said = match t.marking {
+                Some(Some(a)) => format!("From {} · click where it ends", format::clock(a)),
+                _ => "Click where the part to cut starts".to_owned(),
+            };
+            row().min_w(0.0).shrink().role("status").child(text(said).font(l.tnum(12.0, 500.0)).color(k.c.text_base).truncate())
+        }
         (Some((done, replace)), _) => row()
             .gap(6.0)
             .center_y()
@@ -1044,7 +1084,7 @@ fn trim_actions(l: &Look, t: &crate::trim::Trim) -> El {
                     .a11y_hidden(),
             ),
         (None, Some((a, b))) => row().min_w(0.0).shrink().child(text(format!("{} chosen · ⌫ cuts it", format::clock(b - a))).font(l.tnum(12.0, 500.0)).color(k.c.text_muted).truncate()),
-        (None, None) => row().min_w(0.0).shrink().child(text("Drag an end, or across a part to cut it").font(k.ty.small).color(k.c.text_faint).truncate()),
+        (None, None) => row().min_w(0.0).shrink().child(text("Drag an end, or press X to mark a part to cut").font(k.ty.small).color(k.c.text_faint).truncate()),
     };
     let busy = saving.is_some();
     row()
@@ -1052,17 +1092,26 @@ fn trim_actions(l: &Look, t: &crate::trim::Trim) -> El {
         .w_full()
         .gap(8.0)
         .center_y()
-        .child(
-            button("Cut", ButtonVariant::Neutral, "Cut out the part chosen (⌫)")
+        .child({
+            // With a part chosen, Cut cuts it; without, it marks one, and marking, stops.
+            let (label, help) = match (t.chosen, t.marking) {
+                (Some(_), _) => ("Cut", "Cut out the part chosen (⌫)"),
+                (None, Some(_)) => ("Cut…", "Stop marking (Esc)"),
+                (None, None) => ("Cut…", "Mark a part to cut: click where it starts and where it ends (X)"),
+            };
+            button(label, ButtonVariant::Neutral, help)
                 .icon(&SCISSORS)
-                .disabled(busy || t.chosen.is_none())
+                .state(if t.marking.is_some() { rune_kit::State::Pressed } else { rune_kit::State::Rest })
+                .disabled(busy)
                 .on_press(|s: &mut State| {
-                    s.trim_cut();
+                    if !s.trim_cut() {
+                        s.trim_toggle_marking();
+                    }
                 })
                 .build(k)
                 .press_on_return()
-                .key("trim-cut"),
-        )
+                .key("trim-cut")
+        })
         .child(status.grow(1.0))
         .child(button("Cancel", ButtonVariant::Ghost, "Leave it as it was (Esc)").disabled(busy).on_press_tx(|s: &mut State, tx| s.cancel_trim(tx)).build(k).press_on_return().key("trim-cancel"))
         .child(

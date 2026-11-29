@@ -177,8 +177,13 @@ pub struct Trim {
     pub id: String,
     pub edit: Edit,
     pub past: Vec<Edit>,
-    /// A part dragged across, for ⌫ to cut.
+    /// A part dragged across, or marked, for ⌫ to cut.
     pub chosen: Option<(f64, f64)>,
+    /// Marking a part to cut, a click at each end of it (X): `Some(None)` until the first click,
+    /// then where the part starts.
+    pub marking: Option<Option<f64>>,
+    /// While marking, where on the take the pointer is over the bar: where a click would mark.
+    pub over: Option<f64>,
     pub grab: Option<Grab>,
     /// The edit as the drag found it: a step for Undo once it lets go, if it changed anything.
     pub before: Option<Edit>,
@@ -200,7 +205,7 @@ pub enum Grab {
 
 impl Trim {
     pub fn new(id: &str, length: f64) -> Trim {
-        Trim { id: id.to_owned(), edit: Edit::new(length), past: Vec::new(), chosen: None, grab: None, before: None, saving: None, jumped: None }
+        Trim { id: id.to_owned(), edit: Edit::new(length), past: Vec::new(), chosen: None, marking: None, over: None, grab: None, before: None, saving: None, jumped: None }
     }
 
     /// Makes a change Undo can go back on: kept as a step where it changed anything.
@@ -211,6 +216,38 @@ impl Trim {
             self.past.push(was);
         }
         done
+    }
+
+    /// X: marking a part to cut starts, or stops if it had.
+    pub fn toggle_marking(&mut self) {
+        self.marking = if self.marking.is_some() { None } else { Some(None) };
+        self.over = None;
+        if self.marking.is_some() {
+            self.chosen = None;
+        }
+    }
+
+    /// A mark at `t`, while marking: where the part starts, then where it ends, which chooses
+    /// the part between for ⌫ and stops marking. An end too near the start to cut isn't one,
+    /// and marking waits for another. Whether it was marking.
+    pub fn mark(&mut self, t: f64) -> bool {
+        match self.marking {
+            None => false,
+            Some(None) => {
+                self.marking = Some(Some(t));
+                self.chosen = None;
+                true
+            }
+            Some(Some(from)) => {
+                let (a, b) = (from.min(t).max(self.edit.start), from.max(t).min(self.edit.end));
+                if b - a >= LEAST {
+                    self.chosen = Some((a, b));
+                    self.marking = None;
+                    self.over = None;
+                }
+                true
+            }
+        }
     }
 
     /// Back a step, and whether there was one.
@@ -234,6 +271,40 @@ pub fn title(of: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_marks_choose_the_part_between_in_either_order() {
+        let mut t = Trim::new("a", 10.0);
+        assert!(!t.mark(2.0), "not marking, a click marks nothing");
+        t.toggle_marking();
+        assert!(t.mark(6.0));
+        assert_eq!(t.marking, Some(Some(6.0)));
+        assert!(t.mark(2.5));
+        assert_eq!((t.chosen, t.marking), (Some((2.5, 6.0)), None));
+    }
+
+    #[test]
+    fn a_mark_past_an_end_chooses_up_to_it_and_one_too_near_waits() {
+        let mut t = Trim::new("a", 10.0);
+        t.edit.set_end(8.0);
+        t.toggle_marking();
+        t.mark(5.0);
+        t.mark(5.0 + LEAST / 2.0);
+        assert_eq!((t.chosen, t.marking), (None, Some(Some(5.0))), "too near the first: still marking");
+        t.mark(9.5);
+        assert_eq!(t.chosen, Some((5.0, 8.0)));
+    }
+
+    #[test]
+    fn marking_again_stops_it_and_starting_lets_go_of_the_part_chosen() {
+        let mut t = Trim::new("a", 10.0);
+        t.chosen = Some((1.0, 2.0));
+        t.toggle_marking();
+        assert_eq!((t.chosen, t.marking), (None, Some(None)));
+        t.mark(3.0);
+        t.toggle_marking();
+        assert_eq!(t.marking, None);
+    }
 
     #[test]
     fn an_untouched_take_keeps_everything() {

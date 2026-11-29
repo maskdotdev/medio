@@ -22,7 +22,7 @@
 - **Has a Settings window.** ⌘, sets where recordings go, the global shortcut, and whether Medio opens at login.
 - **Keeps a library.** Takes are grouped by day, each with its waveform or first frame, length, format and size. Play one in place, right-click it for more, or drag it into Finder, Mail or Messages.
 - **Gives each take its own page.** Watch or scrub it, skip 15 seconds, rename it in place (the file is renamed too), copy it, show it in Finder or move it to the Trash, with Undo.
-- **Trims a take.** Trim (⌘T) turns the scrubber into a bar with yellow handles at each end: drag them, or press I and O at the playhead. Drag across a part and press ⌫ to cut it out, and playback skips it. ⌘Z steps back. Save as New Take puts a "… Trimmed" copy beside the original; Replace moves the original to the Trash, where ⌘Z brings it back. Cuts are instant, with nothing encoded again, and land on the exact frame or sample. It works the same on a sound, by its waveform.
+- **Trims a take.** Trim (⌘T) turns the scrubber into a bar with yellow handles at each end: drag them, or press I and O at the playhead. To cut a part out, press X (or Cut…), click where it starts and where it ends, and press ⌫; or drag across it. Playback skips what's cut. ⌘Z steps back. Save as New Take puts a "… Trimmed" copy beside the original; Replace moves the original to the Trash, where ⌘Z brings it back. Cuts are instant, with nothing encoded again, and land on the exact frame or sample. It works the same on a sound, by its waveform.
 
 | Picking apps | Library |
 | --- | --- |
@@ -83,11 +83,13 @@ While trimming:
 | Keys | Does |
 | --- | --- |
 | I, O | Start or end at the playhead |
-| ⌫ | Cut out the part dragged across |
+| X | Mark a part to cut: click where it starts, then where it ends |
+| Return, while marking | Mark at the playhead |
+| ⌫ | Cut out the part marked or dragged across |
 | ⌘Z | Step back |
 | Space | Play what's kept |
 | Return | Save as New Take |
-| Esc | Cancel |
+| Esc | Stop marking, or cancel |
 
 ## Project layout
 

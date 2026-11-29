@@ -4632,6 +4632,40 @@ impl State {
         }
     }
 
+    /// X, or Cut with nothing chosen: marking a part to cut starts, a click where it starts and
+    /// one where it ends, or stops if it had.
+    pub fn trim_toggle_marking(&mut self) {
+        if let Some(trim) = self.trim.as_mut().filter(|t| t.saving.is_none()) {
+            trim.toggle_marking();
+        }
+    }
+
+    /// Return while marking: a mark at the playhead, as a click there. Whether it was marking.
+    pub fn trim_mark_here(&mut self) -> bool {
+        let Some(id) = self.trim.as_ref().filter(|t| t.saving.is_none() && t.marking.is_some()).map(|t| t.id.clone()) else { return false };
+        let at = self.play_time(&id);
+        self.trim.as_mut().is_some_and(|t| t.mark(at))
+    }
+
+    /// Esc while marking: marking stops, and the trim stays. Whether it was marking.
+    pub fn trim_stop_marking(&mut self) -> bool {
+        match self.trim.as_mut().filter(|t| t.saving.is_none() && t.marking.is_some()) {
+            Some(t) => {
+                t.toggle_marking();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The pointer over the trim bar while marking, `x` into it of `w`, or gone from it: where a
+    /// click would mark, drawn.
+    pub fn trim_over(&mut self, id: &str, at: Option<[f32; 2]>) {
+        if let Some(trim) = self.trim.as_mut().filter(|t| t.id == id && t.marking.is_some()) {
+            trim.over = at.filter(|[_, w]| *w > 0.0).map(|[x, w]| (x / w).clamp(0.0, 1.0) as f64 * trim.edit.length);
+        }
+    }
+
     /// ⌫: the part dragged across, cut out. Whether there was one to cut.
     pub fn trim_cut(&mut self) -> bool {
         let Some(trim) = self.trim.as_mut().filter(|t| t.saving.is_none()) else { return false };
@@ -4649,7 +4683,8 @@ impl State {
     /// began), or on an end's handle (`end`, the start's for true), `dx` from where it began:
     /// from an end, that end, with the picture showing where it is; from anywhere else, the
     /// playhead, choosing the part dragged across once it moves. A click, without moving, only
-    /// moves the playhead. A cancelled drag leaves the trim as it was.
+    /// moves the playhead, or, marking, marks where the part starts, then where it ends. A
+    /// cancelled drag leaves the trim as it was.
     pub fn trim_drag(&mut self, id: &str, end: Option<bool>, phase: rune::Phase, [x, from, dx, w]: [f32; 4], cancelled: bool) {
         use crate::trim::Grab;
         use rune::Phase;
@@ -4663,12 +4698,21 @@ impl State {
         let at = |x: f32| (x / w).clamp(0.0, 1.0) as f64 * length;
         let px = |t: f64| (t / length) as f32 * w;
         let t = at(x);
+        // Marking, with where the part starts marked, a press marks where it ends.
+        if phase == Phase::Down && end.is_none() && matches!(trim.marking, Some(Some(_))) {
+            trim.mark(t);
+            self.scrub = None;
+            self.seek(id, (t / length) as f32, true);
+            return;
+        }
         let to = match phase {
             Phase::Down => {
                 let (from_start, from_end) = ((x - px(trim.edit.start)).abs(), (x - px(trim.edit.end)).abs());
                 let grab = match end {
                     Some(true) => Grab::Start,
                     Some(false) => Grab::End,
+                    // Marking, a press by an end marks there, rather than taking hold of it.
+                    None if trim.marking.is_some() => Grab::Choose(t),
                     None if from_start <= GRIP && from_start <= from_end => Grab::Start,
                     None if from_end <= GRIP => Grab::End,
                     None => Grab::Choose(t),
@@ -4716,6 +4760,15 @@ impl State {
         };
         let up = phase == Phase::Up;
         if up {
+            // Marking, a click marks where the part starts; a drag across it chooses it at once.
+            if let (Some(Grab::Choose(began)), Some(None), false) = (trim.grab, trim.marking, cancelled) {
+                match trim.chosen {
+                    Some(_) => trim.toggle_marking(),
+                    None => {
+                        trim.mark(began);
+                    }
+                }
+            }
             trim.grab = None;
             match trim.before.take() {
                 Some(was) if cancelled => {

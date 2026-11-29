@@ -305,6 +305,17 @@ pub fn scene_trim(s: &mut State) {
     });
 }
 
+/// Marking a part to cut: where it starts marked, the pointer over where it would end.
+pub fn scene_trim_marking(s: &mut State) {
+    trimming(s, "demo-8", 100.0, |t| {
+        t.edit.set_start(12.0);
+        t.edit.set_end(181.5);
+        t.edit.cut(58.0, 84.0);
+        t.marking = Some(Some(100.0));
+        t.over = Some(132.0);
+    });
+}
+
 /// A tall recording, of a window narrower than it's high, being trimmed: where the window is
 /// wide, its facts go beside the player and the picture takes the height they'd take under it.
 pub fn scene_trim_tall(s: &mut State) {

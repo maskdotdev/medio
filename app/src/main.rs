@@ -432,7 +432,11 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.close_toast(shown, tx);
             return true;
         }
-        // A trim is cancelled before its page is left; one being saved waits.
+        // Marking a part to cut stops first, then the trim is cancelled, before its page is
+        // left; one being saved waits.
+        if s.trim_stop_marking() {
+            return true;
+        }
         if s.trim.is_some() {
             s.cancel_trim(tx);
             return true;
@@ -451,13 +455,19 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // A take whose file is away has nothing to play: Space presses its page's first button, which
     // finds its file, or lets Medio read it.
     let away = s.library.iter().any(|r| r.id == id && r.gone.is_some());
-    // Trimming: I and O put an end at the playhead, ⌫ cuts the part chosen, Return saves it as
-    // a new take. The title's field, while it edits, keeps its keys.
-    if s.trimming(&id).is_some() && s.renaming.is_none() {
+    // Trimming: I and O put an end at the playhead, X marks a part to cut (a click, or Return at
+    // the playhead, at each end), ⌫ cuts the part chosen, Return saves it as a new take. The
+    // title's field, while it edits, keeps its keys.
+    if let Some(marking) = s.trimming(&id).filter(|_| s.renaming.is_none()).map(|t| t.marking.is_some()) {
+        let plain = !ev.mods.cmd && !ev.mods.ctrl;
         match &ev.key {
-            Key::Text(t) if !ev.mods.cmd && !ev.mods.ctrl && t.eq_ignore_ascii_case("i") => s.trim_end_here(true),
-            Key::Text(t) if !ev.mods.cmd && !ev.mods.ctrl && t.eq_ignore_ascii_case("o") => s.trim_end_here(false),
+            Key::Text(t) if plain && t.eq_ignore_ascii_case("i") => s.trim_end_here(true),
+            Key::Text(t) if plain && t.eq_ignore_ascii_case("o") => s.trim_end_here(false),
+            Key::Text(t) if plain && t.eq_ignore_ascii_case("x") => s.trim_toggle_marking(),
             Key::Backspace | Key::Delete if !ev.mods.cmd => return s.trim_cut(),
+            Key::Enter if !ev.mods.cmd && marking && matches!(tx.focused(), None | Some("detail-wave")) => {
+                s.trim_mark_here();
+            }
             Key::Enter if !ev.mods.cmd && matches!(tx.focused(), None | Some("detail-wave")) => s.save_trim(false),
             _ => return on_page_key(s, &id, ev, away, tx),
         }
@@ -567,6 +577,7 @@ fn main() {
             ("detail-narrow", demo::scene_detail_narrow),
             ("trim", demo::scene_trim),
             ("trim-tall", demo::scene_trim_tall),
+            ("trim-marking", demo::scene_trim_marking),
             ("video-tall", demo::scene_video_tall),
             ("trim-audio", demo::scene_trim_audio),
             ("trim-saving", demo::scene_trim_saving),
