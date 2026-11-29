@@ -5,11 +5,15 @@
 //! cargo run -p medio-tap --example tap -- permission
 //! cargo run -p medio-tap --example tap -- record 5 /tmp/mac.m4a            # entire Mac
 //! cargo run -p medio-tap --example tap -- record 5 /tmp/app.wav com.apple.Music
+//! cargo run -p medio-tap --example tap -- record 5 /tmp/hi.wav --depth 32 --rate 96000 --mono
+//! cargo run -p medio-tap --example tap -- record 5 /tmp/lo.m4a --kbps 128
 //! ```
+//!
+//! A `.caf`-less `.m4a` path records AAC unless `--lossless` is given.
 
 #[cfg(target_os = "macos")]
 fn main() {
-    use medio_tap::{Capture, CaptureOptions, Format, Target};
+    use medio_tap::{AudioSettings, Capture, CaptureOptions, Channels, Depth, Format, Target};
     use std::time::{Duration, Instant};
 
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -24,14 +28,38 @@ fn main() {
         Some("record") => {
             let seconds: f64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(5.0);
             let path = std::path::PathBuf::from(args.get(2).cloned().unwrap_or("/tmp/medio-tap.m4a".into()));
-            let format = match path.extension().and_then(|e| e.to_str()) {
-                Some("wav") => Format::Wav,
-                _ => Format::Aac,
+            // The path given is the one written: the capture never writes over a file, so an old one goes first.
+            let _ = std::fs::remove_file(&path);
+            let mut audio = AudioSettings {
+                format: match path.extension().and_then(|e| e.to_str()) {
+                    Some("wav") => Format::Wav,
+                    _ => Format::Aac,
+                },
+                ..AudioSettings::default()
             };
-            let target = if args.len() > 3 { Target::Apps(args[3..].to_vec()) } else { Target::EntireMac };
+            let mut keys = Vec::new();
+            let mut rest = args.iter().skip(3);
+            while let Some(arg) = rest.next() {
+                let mut value = || rest.next().and_then(|v| v.parse::<u32>().ok()).expect("a number");
+                match arg.as_str() {
+                    "--lossless" => audio.format = Format::Alac,
+                    "--mono" => audio.channels = Channels::Mono,
+                    "--kbps" => audio.kbps = value(),
+                    "--rate" => audio.rate = Some(value()),
+                    "--depth" => {
+                        audio.depth = match value() {
+                            16 => Depth::Bits16,
+                            32 => Depth::Float32,
+                            _ => Depth::Bits24,
+                        }
+                    }
+                    key => keys.push(key.to_owned()),
+                }
+            }
+            let target = if keys.is_empty() { Target::EntireMac } else { Target::Apps(keys) };
             println!("permission: {:?}", medio_tap::permission());
-            let capture = Capture::start(CaptureOptions { target, path, format }).expect("start");
-            println!("recording at {} Hz", capture.sample_rate());
+            let capture = Capture::start(CaptureOptions { target, path, audio }).expect("start");
+            println!("recording at {} Hz into {}", capture.sample_rate(), audio.summary(capture.sample_rate()));
             let started = Instant::now();
             while started.elapsed().as_secs_f64() < seconds {
                 std::thread::sleep(Duration::from_millis(250));
@@ -52,7 +80,7 @@ fn main() {
                 finished.dropped_frames
             );
         }
-        _ => eprintln!("usage: tap list | permission | record <seconds> <path> [app-key...]"),
+        _ => eprintln!("usage: tap list | permission | record <seconds> <path> [--lossless] [--kbps N] [--depth 16|24|32] [--rate HZ] [--mono] [app-key...]"),
     }
 }
 

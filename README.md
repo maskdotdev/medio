@@ -5,7 +5,7 @@
 <h1 align="center">Medio</h1>
 
 <p align="center">
-  A personal media tool for macOS. Version 1 records what your Mac plays,<br>
+  A personal media tool for macOS. It records what your Mac plays, or its screen,<br>
   from every app or only the ones you pick.
 </p>
 
@@ -13,12 +13,15 @@
 
 ## What it does
 
-- **Records the whole Mac or chosen apps.** Pick Entire Mac, or switch to Apps and choose any mix of what's running. Apps making sound show a live "Playing" badge.
-- **Shows the sound as it records.** A scrolling waveform, left and right meters, the elapsed time and the file's size as it grows. It tells you when it has heard only silence.
-- **Starts from anywhere.** ⌥⌘R starts and stops a recording from any app, and the menu-bar item shows the elapsed time.
-- **Saves AAC, Apple Lossless or WAV.** AAC at 256 kbps is the smallest; Apple Lossless and WAV keep 24-bit audio.
-- **Keeps a library.** Takes are grouped by day, each with its waveform, length, format and size. Play one in place, or drag it into Finder, Mail or Messages.
-- **Gives each take its own page.** Scrub the waveform, skip 15 seconds, rename it in place (the file is renamed too), show it in Finder or move it to the Trash.
+- **Records sound or the screen.** Audio records what the Mac plays; Screen records a display with its sound. Switch between them in the toolbar.
+- **Records the whole Mac or chosen apps.** Pick Entire Mac (or Entire Screen, on the display you choose), or switch to Apps and choose any mix of what's running. Apps making sound show a live "Playing" badge.
+- **Records part of the screen.** Screen › Area records a rectangle you draw, move and resize on a picture of the display, and remembers it for each display. A screen recording of apps is cut to fit their windows, and picking an app on another display switches to it.
+- **Lets you tune the quality.** Audio: AAC at 128–320 kbps, Apple Lossless at 16 or 24-bit, WAV at 16-bit, 24-bit or 32-bit float; the Mac's own sample rate or 44.1, 48 or 96 kHz, stereo or mono. Screen: H.264, HEVC or ProRes 422 (or 422 HQ), native size down to 720p, 24–120 fps, four quality levels, and whether to show the pointer, rings around clicks and the sound. The popover shows how much space a minute takes.
+- **Shows what it's recording.** A scrolling waveform, left and right meters with peak hold and peak readouts, the elapsed time and the file's size as it grows; a screen recording also shows its live picture. It tells you when it has heard only silence, when the sound drops out, and when the encoder is dropping frames.
+- **Starts from anywhere.** ⌥⌘R (or a shortcut of your own) starts and stops a recording from any app, and the menu-bar item shows the elapsed time. If something stands in the way, such as no app picked or no permission yet, the menus offer the fix instead of a Start that does nothing.
+- **Has a Settings window.** ⌘, sets where recordings go, the global shortcut, and whether Medio opens at login.
+- **Keeps a library.** Takes are grouped by day, each with its waveform or first frame, length, format and size. Play one in place, right-click it for more, or drag it into Finder, Mail or Messages.
+- **Gives each take its own page.** Watch or scrub it, skip 15 seconds, rename it in place (the file is renamed too), copy it, show it in Finder or move it to the Trash, with Undo.
 
 | Picking apps | Library |
 | --- | --- |
@@ -28,7 +31,7 @@
 
 ## Requirements
 
-- macOS 14.4 or later. Medio records through Core Audio process taps.
+- macOS 14.4 or later. Medio records sound through Core Audio process taps and the screen through ScreenCaptureKit. Rings around clicks need macOS 15.
 - Rust. `rust-toolchain.toml` pins the version, and rustup installs it on the first build.
 
 ## Build and run
@@ -38,23 +41,27 @@ cargo run -p medio     # a development build, run from the terminal
 scripts/bundle.sh      # builds Medio.app, signs it and installs it to ~/Applications
 ```
 
-Use the bundled app for real recordings. macOS asks for the System Audio Recording permission per app, and a binary started from a terminal falls under the terminal's permission instead. The first time you record, macOS asks you to allow Medio; you can change it later under System Settings › Privacy & Security › System Audio Recording.
+Use the bundled app for real recordings. macOS asks for recording permission per app, and a binary started from a terminal falls under the terminal's permission instead. The first time you record, macOS asks you to allow Medio; you can change it later under System Settings › Privacy & Security › Screen & System Audio Recording.
 
 `bundle.sh` signs with your first Apple Development certificate when you have one, so macOS remembers the permission across rebuilds. Without one it signs ad hoc, and macOS asks again after every rebuild. Set `MEDIO_SIGN_IDENTITY` to choose the identity, pass `--no-install` to build without installing, or `--debug` to bundle a debug build.
 
 ## Where things go
 
-- Recordings: `~/Music/Medio`, each named for when it started and what it recorded.
+- Sound recordings: `~/Music/Medio`; screen recordings: `~/Movies/Medio`. Each is named for when it started and what it recorded.
+- Quality settings: `~/Library/Application Support/Medio/prefs.json`.
 - Titles and waveforms: `~/Library/Application Support/Medio/library.json`.
 
 ## Keyboard
 
 | Keys | Does |
 | --- | --- |
-| ⌥⌘R | Start or stop recording, from any app |
-| ⌘R | Start or stop recording |
+| ⌥⌘R | Start or stop recording, from any app (change it in Settings) |
+| ⌘R | Start or stop recording, when there's no global shortcut |
 | ⌘1, ⌘2 | Go to Record, Library |
-| ⇧⌘B | Show or hide the sidebar |
+| ⌘F | Search the library |
+| ⌃⌘S | Show or hide the sidebar |
+| ⌘, | Settings |
+| ⌘Z | Undo Move to Trash |
 
 On a take's page:
 
@@ -62,14 +69,18 @@ On a take's page:
 | --- | --- |
 | Space | Play or pause |
 | ←, → | Back or forward 5 seconds |
+| ⇧←, ⇧→ | Back or forward 15 seconds |
 | Return | Rename |
+| ⌘C | Copy the file |
+| ⇧⌘R | Show in Finder |
 | ⌘⌫ | Move to the Trash |
-| Esc | Back to the library |
+| ⌘[, Esc | Back to the library |
 
 ## Project layout
 
 - `app/`: the Medio app, built with [Rune](https://github.com/anomalyco/rune) and its `rune-kit` controls.
-- `crates/medio-tap/`: the capture engine. Core Audio process taps for the whole Mac or chosen apps, encoding, and waveform peaks. Its example is a command-line check: `cargo run -p medio-tap --example tap -- list` lists apps, and `examples/tap.rs` shows the rest.
+- `crates/medio-tap/`: the sound capture engine. Core Audio process taps for the whole Mac or chosen apps, encoding, and waveform peaks. Its example is a command-line check: `cargo run -p medio-tap --example tap -- list` lists apps, and `examples/tap.rs` shows the rest.
+- `crates/medio-screen/`: the screen capture engine. ScreenCaptureKit for a display or chosen apps' windows, with their sound, encoded by AVAssetWriter. `cargo run -p medio-screen --example screen -- displays` lists displays; `examples/screen.rs` shows the rest.
 - `scripts/bundle.sh`: builds, signs and installs Medio.app.
 - `scripts/make-icon.py`: draws the icon (needs Pillow).
 
@@ -83,7 +94,9 @@ target/debug/medio --scene library --snap library.png --settle --size 1080x720 -
 target/debug/medio --scene detail --script scripts/qa/rename.json --tree tree.json --at 2.4
 ```
 
-The scenes with sample data are `record`, `apps`, `recording`, `library`, `detail`, `permission`, `saved` and `empty`. Release builds ignore these flags and open the app.
+The scenes with sample data are `record`, `apps`, `recording`, `library`, `library-search`, `library-no-match`, `detail`, `permission`, `saved`, `last-take`, `stopped`, `stopped-take`, `stopped-detail`, `trashed`, `empty`, `blocked-apps`, `quality`, `screen`, `display-gone`, `screen-apps`, `screen-apps-away`, `screen-apps-gone`, `screen-recording`, `quality-screen`, `video-detail`, `library-recording`, `library-narrow`, `detail-narrow` and `record-narrow`. `--window settings` renders the Settings window instead. `target/debug/medio --list-scenes` lists them all. Release builds ignore these flags and open the app.
+
+To click through a scene in a window, add `--demo`, as in `target/debug/medio --demo --scene kept-stage`. With `--demo`, Medio uses sample data, records nothing, and writes neither the Library's index nor the preferences. A scene without `--demo` or a snapshot isn't supported.
 
 `cargo test` runs the unit tests.
 

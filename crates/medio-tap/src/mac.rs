@@ -15,7 +15,7 @@ use objc2::AnyThread;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool};
 use objc2_audio_toolbox::{
-    AudioConverterRef, AudioConverterSetProperty, AudioFileFlags, ExtAudioFileCreateWithURL,
+    AudioConverterRef, AudioConverterSetProperty, ExtAudioFileCreateWithURL,
     ExtAudioFileDispose, ExtAudioFileGetProperty, ExtAudioFileOpenURL, ExtAudioFileRead,
     ExtAudioFileRef, ExtAudioFileSetProperty, ExtAudioFileWrite, kAudioConverterEncodeBitRate,
     kAudioFileM4AType, kAudioFileWAVEType, kExtAudioFileProperty_AudioConverter,
@@ -39,7 +39,8 @@ use objc2_core_audio::{
 };
 use objc2_core_audio_types::{
     AudioBuffer, AudioBufferList, AudioStreamBasicDescription, AudioTimeStamp,
-    kAppleLosslessFormatFlag_24BitSourceData, kAudioFormatAppleLossless,
+    kAppleLosslessFormatFlag_16BitSourceData, kAppleLosslessFormatFlag_24BitSourceData,
+    kAudioFormatAppleLossless,
     kAudioFormatFlagIsFloat, kAudioFormatFlagIsPacked, kAudioFormatFlagIsSignedInteger,
     kAudioFormatFlagsNativeFloatPacked, kAudioFormatLinearPCM, kAudioFormatMPEG4AAC,
 };
@@ -47,8 +48,8 @@ use objc2_core_foundation::{CFDictionary, CFRetained, CFString, CFURL};
 use objc2_foundation::{NSArray, NSBundle, NSMutableDictionary, NSNumber, NSString, NSURL, NSUUID};
 
 use crate::{
-    AppSource, CaptureOptions, Error, Finished, Format, PeakAccumulator, Permission, Result,
-    Target,
+    AppSource, AudioSettings, CaptureOptions, Depth, Error, Finished, Format, PeakAccumulator,
+    Permission, Result, Target,
 };
 
 const SYSTEM: AudioObjectID = kAudioObjectSystemObject as AudioObjectID;
@@ -57,7 +58,6 @@ const RING_SECONDS: f64 = 4.0;
 /// How often a running capture re-resolves its apps, so a browser tab that
 /// starts a new helper process mid-recording is still heard.
 const FOLLOW_EVERY: Duration = Duration::from_millis(1500);
-const AAC_BIT_RATE: u32 = 256_000;
 
 fn check(status: i32, action: &'static str) -> Result<()> {
     if status == 0 { Ok(()) } else { Err(Error::new(action, status)) }
@@ -213,6 +213,11 @@ fn outermost_app(path: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// The `.app` bundle a process runs from, helpers folded into their app.
+pub fn app_bundle(pid: i32) -> Option<PathBuf> {
+    outermost_app(&pid_path(pid)?)
 }
 
 fn bundle_identifier(app: &Path) -> Option<String> {
@@ -372,15 +377,15 @@ pub fn request_permission(done: impl FnOnce(bool) + Send + 'static) -> bool {
 // ---------------------------------------------------------------------------
 // Files
 
-fn client_format(sample_rate: f64) -> AudioStreamBasicDescription {
+fn client_format(sample_rate: f64, channels: u32) -> AudioStreamBasicDescription {
     AudioStreamBasicDescription {
         mSampleRate: sample_rate,
         mFormatID: kAudioFormatLinearPCM,
         mFormatFlags: kAudioFormatFlagsNativeFloatPacked,
-        mBytesPerPacket: 8,
+        mBytesPerPacket: 4 * channels,
         mFramesPerPacket: 1,
-        mBytesPerFrame: 8,
-        mChannelsPerFrame: 2,
+        mBytesPerFrame: 4 * channels,
+        mChannelsPerFrame: channels,
         mBitsPerChannel: 32,
         mReserved: 0,
     }
@@ -397,49 +402,67 @@ fn as_cf_url(url: &NSURL) -> &CFURL {
 
 struct FileWriter {
     file: ExtAudioFileRef,
+    /// 1 when stereo is mixed down before it is written.
+    channels: u32,
+    mono: Vec<f32>,
 }
 
 // The file handle is only ever used by one thread at a time.
 unsafe impl Send for FileWriter {}
 
 impl FileWriter {
-    fn create(path: &Path, format: Format, sample_rate: f64) -> Result<Self> {
-        let (file_type, mut file_format) = match format {
+    /// A file for `settings`, fed stereo float at `source_rate`. ExtAudioFile
+    /// resamples when the file's rate differs.
+    fn create(path: &Path, settings: &AudioSettings, source_rate: f64) -> Result<Self> {
+        let channels = settings.channels.count();
+        let rate = settings.file_rate(source_rate);
+        let (file_type, mut file_format) = match settings.format {
             Format::Aac => (
                 kAudioFileM4AType,
                 AudioStreamBasicDescription {
-                    // The AAC encoder tops out at 48 kHz; ExtAudioFile resamples.
-                    mSampleRate: sample_rate.min(48_000.0),
+                    mSampleRate: rate,
                     mFormatID: kAudioFormatMPEG4AAC,
-                    mChannelsPerFrame: 2,
+                    mChannelsPerFrame: channels,
                     ..zeroed_format()
                 },
             ),
             Format::Alac => (
                 kAudioFileM4AType,
                 AudioStreamBasicDescription {
-                    mSampleRate: sample_rate,
+                    mSampleRate: rate,
                     mFormatID: kAudioFormatAppleLossless,
-                    mFormatFlags: kAppleLosslessFormatFlag_24BitSourceData,
+                    mFormatFlags: match settings.file_depth() {
+                        Some(Depth::Bits16) => kAppleLosslessFormatFlag_16BitSourceData,
+                        _ => kAppleLosslessFormatFlag_24BitSourceData,
+                    },
                     mFramesPerPacket: 4096,
-                    mChannelsPerFrame: 2,
+                    mChannelsPerFrame: channels,
                     ..zeroed_format()
                 },
             ),
-            Format::Wav => (
-                kAudioFileWAVEType,
-                AudioStreamBasicDescription {
-                    mSampleRate: sample_rate,
-                    mFormatID: kAudioFormatLinearPCM,
-                    mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
-                    mBytesPerPacket: 6,
-                    mFramesPerPacket: 1,
-                    mBytesPerFrame: 6,
-                    mChannelsPerFrame: 2,
-                    mBitsPerChannel: 24,
-                    mReserved: 0,
-                },
-            ),
+            Format::Wav => {
+                let depth = settings.file_depth().unwrap_or_default();
+                let bytes = depth.bits() / 8;
+                let flags = if depth == Depth::Float32 {
+                    kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked
+                } else {
+                    kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked
+                };
+                (
+                    kAudioFileWAVEType,
+                    AudioStreamBasicDescription {
+                        mSampleRate: rate,
+                        mFormatID: kAudioFormatLinearPCM,
+                        mFormatFlags: flags,
+                        mBytesPerPacket: bytes * channels,
+                        mFramesPerPacket: 1,
+                        mBytesPerFrame: bytes * channels,
+                        mChannelsPerFrame: channels,
+                        mBitsPerChannel: depth.bits(),
+                        mReserved: 0,
+                    },
+                )
+            }
         };
         let url = file_url(path)?;
         let mut file: ExtAudioFileRef = ptr::null_mut();
@@ -450,14 +473,15 @@ impl FileWriter {
                     file_type,
                     NonNull::from(&mut file_format),
                     ptr::null(),
-                    AudioFileFlags::EraseFile.bits(),
+                    // No EraseFile: a file already at the path makes this fail, never lost to it.
+                    0,
                     NonNull::from(&mut file),
                 )
             },
             "Creating the recording file",
         )?;
-        let writer = Self { file };
-        let mut client = client_format(sample_rate);
+        let writer = Self { file, channels, mono: Vec::new() };
+        let mut client = client_format(source_rate, channels);
         check(
             unsafe {
                 ExtAudioFileSetProperty(
@@ -469,9 +493,9 @@ impl FileWriter {
             },
             "Setting up the encoder",
         )?;
-        if format == Format::Aac {
+        if settings.format == Format::Aac {
             // Best effort: the encoder's default bit rate is acceptable.
-            writer.set_bit_rate(AAC_BIT_RATE);
+            writer.set_bit_rate(settings.aac_bit_rate());
         }
         Ok(writer)
     }
@@ -504,17 +528,25 @@ impl FileWriter {
         }
     }
 
+    /// Writes interleaved stereo, mixed to mono first when the file is mono.
     fn write(&mut self, interleaved: &mut [f32]) -> Result<()> {
         let frames = interleaved.len() / 2;
         if frames == 0 {
             return Ok(());
         }
+        let data: &mut [f32] = if self.channels == 1 {
+            self.mono.clear();
+            self.mono.extend(interleaved.as_chunks::<2>().0.iter().map(|f| (f[0] + f[1]) * 0.5));
+            &mut self.mono
+        } else {
+            interleaved
+        };
         let mut list = AudioBufferList {
             mNumberBuffers: 1,
             mBuffers: [AudioBuffer {
-                mNumberChannels: 2,
-                mDataByteSize: (frames * 8) as u32,
-                mData: interleaved.as_mut_ptr().cast(),
+                mNumberChannels: self.channels,
+                mDataByteSize: (frames * 4 * self.channels as usize) as u32,
+                mData: data.as_mut_ptr().cast(),
             }],
         };
         check(
@@ -557,7 +589,7 @@ pub fn analyze(path: &Path) -> Result<(f64, Vec<f32>)> {
     let url = file_url(path)?;
     let mut file: ExtAudioFileRef = ptr::null_mut();
     check(unsafe { ExtAudioFileOpenURL(as_cf_url(&url), NonNull::from(&mut file)) }, "Opening the file")?;
-    let reader = FileWriter { file }; // disposes on drop
+    let reader = FileWriter { file, channels: 2, mono: Vec::new() }; // disposes on drop
     let mut source = zeroed_format();
     let mut size = size_of::<AudioStreamBasicDescription>() as u32;
     check(
@@ -572,7 +604,7 @@ pub fn analyze(path: &Path) -> Result<(f64, Vec<f32>)> {
         "Reading the file format",
     )?;
     let sample_rate = if source.mSampleRate > 0.0 { source.mSampleRate } else { 48_000.0 };
-    let mut client = client_format(sample_rate);
+    let mut client = client_format(sample_rate, 2);
     check(
         unsafe {
             ExtAudioFileSetProperty(
@@ -811,6 +843,7 @@ pub struct Capture {
     stop: Arc<AtomicBool>,
     writer: Option<JoinHandle<Result<()>>>,
     sample_rate: f64,
+    file_rate: f64,
     path: PathBuf,
     started: Instant,
 }
@@ -841,7 +874,8 @@ impl Capture {
         let sample_rate = if format.mSampleRate > 0.0 { format.mSampleRate } else { 48_000.0 };
         hal.device = create_device(&tap_uid)?;
 
-        let file = FileWriter::create(&options.path, options.format, sample_rate)?;
+        let file = FileWriter::create(&options.path, &options.audio, sample_rate)?;
+        let file_rate = options.audio.file_rate(sample_rate);
         let (producer, consumer) = rtrb::RingBuffer::new((sample_rate * 2.0 * RING_SECONDS) as usize);
         let meters = Arc::new(Meters::default());
         hal.feed = Box::into_raw(Box::new(Feed { producer, meters: meters.clone() }));
@@ -867,6 +901,7 @@ impl Capture {
             stop,
             writer: Some(writer),
             sample_rate,
+            file_rate,
             path: options.path,
             started: Instant::now(),
         };
@@ -880,8 +915,14 @@ impl Capture {
         &self.path
     }
 
+    /// The rate the Mac plays at, which the tap delivers.
     pub fn sample_rate(&self) -> f64 {
         self.sample_rate
+    }
+
+    /// The rate the file is written at.
+    pub fn file_rate(&self) -> f64 {
+        self.file_rate
     }
 
     /// Wall-clock time since the device started.
@@ -931,7 +972,7 @@ impl Capture {
         Ok(Finished {
             path: self.path.clone(),
             seconds: frames as f64 / self.sample_rate,
-            sample_rate: self.sample_rate,
+            sample_rate: self.file_rate,
             peaks: self.meters.peaks.lock().map(|p| p.clone()).unwrap_or_default(),
             heard_signal: self.meters.heard.load(Ordering::Acquire),
             dropped_frames: self.meters.dropped.load(Ordering::Acquire),
@@ -1069,11 +1110,25 @@ mod tests {
 
     #[test]
     fn analyze_reads_a_generated_file() {
+        use crate::Channels;
         let dir = std::env::temp_dir().join(format!("medio-tap-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        let mut cases = Vec::new();
         for format in Format::ALL {
-            let path = dir.join(format!("tone.{}", format.extension()));
-            let mut writer = FileWriter::create(&path, format, 48_000.0).expect("create");
+            for depth in Depth::ALL.into_iter().filter(|d| format == Format::Aac || d.fits(format)) {
+                for channels in [Channels::Stereo, Channels::Mono] {
+                    for rate in [None, Some(44_100), Some(96_000)] {
+                        cases.push(AudioSettings { format, kbps: 192, depth, rate, channels });
+                    }
+                }
+            }
+        }
+        for (i, settings) in cases.iter().enumerate() {
+            let path = dir.join(format!("tone-{i}.{}", settings.format.extension()));
+            let mut writer = FileWriter::create(&path, settings, 48_000.0).expect("create");
+            // The file the writer makes as it starts is the one it finishes: the app holds it
+            // from the start, and knows the take's file by it.
+            let made = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&path).expect("made at create"));
             let mut samples: Vec<f32> = (0..48_000)
                 .flat_map(|i| {
                     let s = (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5;
@@ -1082,10 +1137,11 @@ mod tests {
                 .collect();
             writer.write(&mut samples).expect("write");
             writer.close().expect("close");
+            assert_eq!(std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&path).unwrap()), made, "{settings:?}: the file was replaced as it finished");
             let (seconds, peaks) = analyze(&path).expect("analyze");
-            assert!((seconds - 1.0).abs() < 0.05, "{format:?}: {seconds}");
+            assert!((seconds - 1.0).abs() < 0.05, "{settings:?}: {seconds}");
             let loudest = peaks.iter().copied().fold(0.0, f32::max);
-            assert!((loudest - 0.5).abs() < 0.05, "{format:?}: {loudest}");
+            assert!((loudest - 0.5).abs() < 0.05, "{settings:?}: {loudest}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

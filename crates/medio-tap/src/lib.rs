@@ -11,6 +11,7 @@ mod peaks;
 
 pub use peaks::{PEAKS_PER_SECOND, PeakAccumulator, display_level, downsample};
 
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::PathBuf;
 
@@ -18,7 +19,7 @@ use std::path::PathBuf;
 mod mac;
 
 #[cfg(target_os = "macos")]
-pub use mac::{Capture, Levels, analyze, list_apps, permission, request_permission};
+pub use mac::{Capture, Levels, analyze, app_bundle, list_apps, permission, request_permission};
 
 /// An app that has registered with the audio system.
 ///
@@ -48,14 +49,15 @@ pub enum Target {
 }
 
 /// The file the recording is written to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Format {
-    /// AAC 256 kbps in `.m4a`: small, plays everywhere.
+    /// AAC in `.m4a`: small, plays everywhere.
     #[default]
     Aac,
-    /// Apple Lossless (24-bit) in `.m4a`.
+    /// Apple Lossless in `.m4a`.
     Alac,
-    /// 24-bit PCM `.wav`.
+    /// PCM `.wav`.
     Wav,
 }
 
@@ -79,18 +81,159 @@ impl Format {
 
     pub fn detail(self) -> &'static str {
         match self {
-            Format::Aac => "256 kbps · smallest",
-            Format::Alac => "Apple Lossless · 24-bit",
-            Format::Wav => "PCM · 24-bit",
+            Format::Aac => "Small, plays everywhere",
+            Format::Alac => "Apple Lossless, bit-perfect",
+            Format::Wav => "Uncompressed, for editing",
         }
     }
+}
+
+/// Bits per sample in Lossless and WAV files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Depth {
+    Bits16,
+    #[default]
+    Bits24,
+    /// WAV only: the tap's own 32-bit float samples, untouched.
+    Float32,
+}
+
+impl Depth {
+    pub const ALL: [Depth; 3] = [Depth::Bits16, Depth::Bits24, Depth::Float32];
+
+    pub fn bits(self) -> u32 {
+        match self {
+            Depth::Bits16 => 16,
+            Depth::Bits24 => 24,
+            Depth::Float32 => 32,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Depth::Bits16 => "16-bit",
+            Depth::Bits24 => "24-bit",
+            Depth::Float32 => "32-bit float",
+        }
+    }
+
+    /// Whether a format can store this depth.
+    pub fn fits(self, format: Format) -> bool {
+        match format {
+            Format::Aac => false,
+            Format::Alac => self != Depth::Float32,
+            Format::Wav => true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Channels {
+    #[default]
+    Stereo,
+    /// Left and right mixed to one channel.
+    Mono,
+}
+
+impl Channels {
+    pub fn count(self) -> u32 {
+        match self {
+            Channels::Stereo => 2,
+            Channels::Mono => 1,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Channels::Stereo => "Stereo",
+            Channels::Mono => "Mono",
+        }
+    }
+}
+
+/// AAC bit rates offered, in kbps (stereo; mono files use half).
+pub const AAC_KBPS: [u32; 4] = [128, 192, 256, 320];
+/// File sample rates offered besides the rate the Mac plays at.
+pub const SAMPLE_RATES: [u32; 3] = [44_100, 48_000, 96_000];
+/// The AAC encoder's highest sample rate.
+pub const AAC_MAX_RATE: f64 = 48_000.0;
+
+/// How the audio file is encoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioSettings {
+    pub format: Format,
+    /// AAC bit rate for stereo, kbps.
+    pub kbps: u32,
+    /// Lossless and WAV sample depth.
+    pub depth: Depth,
+    /// File sample rate in Hz; `None` keeps the rate the Mac plays at.
+    pub rate: Option<u32>,
+    pub channels: Channels,
+}
+
+impl Default for AudioSettings {
+    fn default() -> Self {
+        AudioSettings { format: Format::Aac, kbps: 256, depth: Depth::Bits24, rate: None, channels: Channels::Stereo }
+    }
+}
+
+impl AudioSettings {
+    /// The rate the file is written at when the Mac plays at `source` Hz.
+    pub fn file_rate(&self, source: f64) -> f64 {
+        let rate = self.rate.map_or(source, f64::from);
+        if self.format == Format::Aac { rate.min(AAC_MAX_RATE) } else { rate }
+    }
+
+    /// The sample depth written, `None` for AAC.
+    pub fn file_depth(&self) -> Option<Depth> {
+        match self.format {
+            Format::Aac => None,
+            Format::Alac if self.depth == Depth::Float32 => Some(Depth::Bits24),
+            _ => Some(self.depth),
+        }
+    }
+
+    /// The AAC bit rate written, bits per second: half for mono, so each
+    /// channel keeps the quality the stereo figure implies.
+    pub fn aac_bit_rate(&self) -> u32 {
+        let kbps = self.kbps.clamp(64, 320);
+        kbps * 1000 / if self.channels == Channels::Mono { 2 } else { 1 }
+    }
+
+    /// Bytes a second of recording takes, roughly (Lossless varies with the music).
+    pub fn bytes_per_second(&self, source: f64) -> f64 {
+        let frame = |bits: u32| self.file_rate(source) * self.channels.count() as f64 * bits as f64 / 8.0;
+        match self.format {
+            Format::Aac => self.aac_bit_rate() as f64 / 8.0,
+            Format::Alac => frame(self.file_depth().map_or(24, Depth::bits)) * 0.55,
+            Format::Wav => frame(self.file_depth().map_or(24, Depth::bits)),
+        }
+    }
+
+    /// "256 kbps · 48 kHz · Stereo", "24-bit · 96 kHz · Mono".
+    pub fn summary(&self, source: f64) -> String {
+        let quality = match self.file_depth() {
+            None => format!("{} kbps", self.aac_bit_rate() / 1000),
+            Some(depth) => depth.label().to_owned(),
+        };
+        format!("{quality} · {} · {}", khz(self.file_rate(source)), self.channels.label())
+    }
+}
+
+/// "48 kHz", "44.1 kHz".
+pub fn khz(rate: f64) -> String {
+    let k = rate / 1000.0;
+    if (k - k.round()).abs() < 0.05 { format!("{:.0} kHz", k) } else { format!("{:.1} kHz", k) }
 }
 
 #[derive(Debug, Clone)]
 pub struct CaptureOptions {
     pub target: Target,
     pub path: PathBuf,
-    pub format: Format,
+    pub audio: AudioSettings,
 }
 
 /// A recording that has been finalized on disk.

@@ -34,6 +34,21 @@ impl PeakAccumulator {
         }
     }
 
+    /// Feeds `frames` frames of silence, a stretch with no sound in it, without making them:
+    /// an hour costs one step a peak, not a buffer of zeros.
+    pub fn push_silence(&mut self, mut frames: usize, out: &mut Vec<f32>) {
+        while frames > 0 {
+            let take = frames.min(self.frames_per_peak - self.count);
+            self.count += take;
+            frames -= take;
+            if self.count == self.frames_per_peak {
+                out.push(self.current.min(1.0));
+                self.count = 0;
+                self.current = 0.0;
+            }
+        }
+    }
+
     /// Emits the partial slice at the end of a recording, if any.
     pub fn finish(&mut self, out: &mut Vec<f32>) {
         if self.count > 0 {
@@ -75,6 +90,20 @@ pub fn display_level(amplitude: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn silence_fills_slices_as_zeros_would() {
+        let (mut a, mut b) = (PeakAccumulator::new(48_000.0), PeakAccumulator::new(48_000.0));
+        let (mut by_zeros, mut by_count) = (Vec::new(), Vec::new());
+        a.push_stereo(&[0.5; 2 * 700], &mut by_zeros);
+        b.push_stereo(&[0.5; 2 * 700], &mut by_count);
+        a.push_stereo(&[0.0; 2 * 2_500], &mut by_zeros);
+        b.push_silence(2_500, &mut by_count);
+        a.finish(&mut by_zeros);
+        b.finish(&mut by_count);
+        assert_eq!(by_zeros, by_count);
+        assert_eq!(by_count.len(), 4);
+    }
 
     #[test]
     fn one_peak_per_slice_of_frames() {
