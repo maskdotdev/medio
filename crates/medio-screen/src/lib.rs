@@ -13,8 +13,12 @@ use std::fmt;
 use std::path::PathBuf;
 
 #[cfg(target_os = "macos")]
+mod cut;
+#[cfg(target_os = "macos")]
 mod mac;
 
+#[cfg(target_os = "macos")]
+pub use cut::cut;
 #[cfg(target_os = "macos")]
 pub use mac::{Capture, Levels, click_rings, displays, permission, playable, request_permission, windowed_apps};
 

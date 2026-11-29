@@ -9,6 +9,7 @@ mod prefs;
 mod settings;
 mod state;
 mod tray;
+mod trim;
 mod ui;
 
 use rune::{AppHandle, AppSpec, Chrome, Key, KeyEvent, MenuItem, ShortcutError, ShortcutId, Tx, WindowHandle, WindowOptions, WindowSpec};
@@ -120,6 +121,8 @@ pub struct MenuState {
     /// Its file is being renamed, on a disk slow to answer: Rename, Move Again and Move to Trash
     /// wait for it, dimmed, as for a move.
     pub renaming: bool,
+    /// Edit › Trim can start on the take: its file is here, and it isn't being trimmed already.
+    pub trim: bool,
     pub playing: bool,
     pub sidebar: bool,
     /// A failure has details to copy: Help › Copy Last Error Details.
@@ -279,6 +282,17 @@ fn menus(m: MenuState) -> Vec<MenuItem<State>> {
         .menu("Edit")
         .key_equivalent(shortcut("mod+f"))
         .keys_first(),
+        MenuItem::separator().menu("Edit"),
+        MenuItem::new("Trim…", |s: &mut State, tx: &mut Tx| {
+            if let Some(id) = detail_id(s) {
+                s.start_trim(&id, tx);
+            }
+        })
+        .id("trim")
+        .menu("Edit")
+        .enabled(m.trim)
+        .key_equivalent(shortcut("mod+t"))
+        .keys_first(),
         MenuItem::new("Record", |s: &mut State, _: &mut Tx| s.open(Screen::Record)).id("go-record").menu("View").key_equivalent(shortcut("mod+1")).keys_first(),
         MenuItem::new("Library", |s: &mut State, _: &mut Tx| s.open(Screen::Library)).id("go-library").menu("View").key_equivalent(shortcut("mod+2")).keys_first(),
         MenuItem::new("Back", |s: &mut State, tx: &mut Tx| s.back_to_library(tx))
@@ -379,6 +393,10 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.sidebar.toggle();
         return true;
     }
+    // Trimming, ⌘Z steps back through the trim first; with none to step back, it undoes a Trash.
+    if ev.is_command('z') && !ev.mods.shift && s.renaming.is_none() && s.trim_undo() {
+        return true;
+    }
     if ev.is_command('z') && !ev.mods.shift && s.undo.is_some() && s.restoring.is_none() && s.renaming.is_none() {
         s.undo_trash(tx);
         return true;
@@ -414,6 +432,11 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.close_toast(shown, tx);
             return true;
         }
+        // A trim is cancelled before its page is left; one being saved waits.
+        if s.trim.is_some() {
+            s.cancel_trim(tx);
+            return true;
+        }
         if detail_id(s).is_some() {
             s.back_to_library(tx);
             return true;
@@ -425,10 +448,30 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.copy_take(&id, tx);
         return true;
     }
-    let by = if ev.mods.shift { ui::SKIP } else { ui::NUDGE };
     // A take whose file is away has nothing to play: Space presses its page's first button, which
     // finds its file, or lets Medio read it.
     let away = s.library.iter().any(|r| r.id == id && r.gone.is_some());
+    // Trimming: I and O put an end at the playhead, ⌫ cuts the part chosen, Return saves it as
+    // a new take. The title's field, while it edits, keeps its keys.
+    if s.trimming(&id).is_some() && s.renaming.is_none() {
+        match &ev.key {
+            Key::Text(t) if !ev.mods.cmd && !ev.mods.ctrl && t.eq_ignore_ascii_case("i") => s.trim_end_here(true),
+            Key::Text(t) if !ev.mods.cmd && !ev.mods.ctrl && t.eq_ignore_ascii_case("o") => s.trim_end_here(false),
+            Key::Backspace | Key::Delete if !ev.mods.cmd => return s.trim_cut(),
+            Key::Enter if !ev.mods.cmd && matches!(tx.focused(), None | Some("detail-wave")) => s.save_trim(false),
+            _ => return on_page_key(s, &id, ev, away, tx),
+        }
+        return true;
+    }
+    on_page_key(s, &id, ev, away, tx)
+}
+
+/// A key on a take's page: Space plays it, the arrows skip, ⌘⌫ moves it to the Trash and Return
+/// renames it.
+fn on_page_key(s: &mut State, id: &str, ev: &KeyEvent, away: bool, tx: &mut Tx) -> bool {
+    let by = if ev.mods.shift { ui::SKIP } else { ui::NUDGE };
+    let trimming = s.trimming(id).is_some();
+    let id = id.to_owned();
     match &ev.key {
         Key::Text(t) if t == " " && !ev.mods.cmd && away => s.press_away_lead(&id, tx),
         Key::Text(t) if t == " " && !ev.mods.cmd => s.toggle_play(&id),
@@ -438,7 +481,7 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Backspace if ev.mods.cmd => s.trash(&id),
         // From the page, its title or its wave: a control that has focus and doesn't take Return
         // itself (the sidebar's, a pending Moving…) never renames the take behind it.
-        Key::Enter if !ev.mods.cmd && matches!(tx.focused(), None | Some("detail-title" | "detail-rename" | "detail-wave")) => s.rename_title(&id, tx),
+        Key::Enter if !ev.mods.cmd && !trimming && matches!(tx.focused(), None | Some("detail-title" | "detail-rename" | "detail-wave")) => s.rename_title(&id, tx),
         _ => return false,
     }
     true
@@ -522,6 +565,11 @@ fn main() {
             ("display-gone", demo::scene_display_gone),
             ("library-no-match", demo::scene_library_no_match),
             ("detail-narrow", demo::scene_detail_narrow),
+            ("trim", demo::scene_trim),
+            ("trim-tall", demo::scene_trim_tall),
+            ("video-tall", demo::scene_video_tall),
+            ("trim-audio", demo::scene_trim_audio),
+            ("trim-saving", demo::scene_trim_saving),
             ("record-narrow", demo::scene_record_narrow),
             ("index-failed", demo::scene_index_failed),
             ("stopped-index-failed", demo::scene_stopped_index_failed),

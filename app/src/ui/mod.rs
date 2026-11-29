@@ -1952,7 +1952,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Wide, the toolbar's ends keep to the page's column, as its content does: the tools stay
     // over what they act on rather than out at the window's edges. Measured from the slots'
     // own edges, which the padding doesn't move.
-    let guide = cx.layout_with("page", |r| (r[0] + (r[2] - COLUMN) / 2.0, r[0] + (r[2] + COLUMN) / 2.0));
+    let column = if matches!(s.screen, Screen::Detail(_)) { detail::WIDE } else { COLUMN };
+    let guide = cx.layout_with("page", move |r| (r[0] + (r[2] - column) / 2.0, r[0] + (r[2] + column) / 2.0));
     let lead_pad = guide.zip(cx.layout_with("toolbar-leading", |r| r[0])).map_or(0.0, |((left, _), x)| (left - x).max(0.0).round());
     let trail_pad = guide.zip(cx.layout_with("toolbar-trailing", |r| r[0] + r[2])).map_or(0.0, |((_, right), x)| (x - right).max(0.0).round());
     let mut leads = Vec::new();

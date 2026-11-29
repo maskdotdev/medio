@@ -1,7 +1,7 @@
 //! One take: its picture or waveform to scrub, transport, the file's facts and actions.
 
 use super::wave::Wave;
-use super::{EditingField, BACK, COPY, FORWARD, Look, MOVIE, PAUSE, PENCIL, PLAY, REMOVE, REVEAL, TRASH};
+use super::{EditingField, BACK, COPY, FORWARD, Look, MOVIE, PAUSE, PENCIL, PLAY, REMOVE, REVEAL, SCISSORS, TRASH};
 use crate::format;
 use crate::library::{Gone, Recording};
 use crate::state::{RenameAt, State};
@@ -25,7 +25,7 @@ const STRIP_H: f32 = 44.0;
 /// `PICTURE_LEAST`, so the transport stays 12 pt clear of it.
 const PICTURE_MIN: f32 = 150.0;
 const PICTURE_LEAST: f32 = 96.0;
-const PICTURE_MAX: f32 = 600.0;
+const PICTURE_MAX: f32 = 900.0;
 /// Everything on a movie's page but its picture: padding 18 + 32 (under a toast, the scroll's
 /// end 20 pt over it and 12 pt clear of it), header 48, gap 18, the player's padding 20 + 18 and
 /// the gap under the picture 6, strip 44, times 16, transport 52, gaps 3 × 10, and a little air.
@@ -47,6 +47,23 @@ const STRIP_H_OPEN: f32 = 32.0;
 const OPENED_ROOM: f32 = 18.0 + 16.0 + 41.0 + 12.0 + 16.0 - 34.0;
 /// What opening reveals: the facts card's padding, its first row and 12 pt under it.
 const FIRST: f32 = 16.0 + 41.0 + 12.0;
+/// A take's page is as wide as the window leaves, to this: wider than the Library's column, as
+/// a picture and a waveform to trim want the room a reading column doesn't.
+pub const WIDE: f32 = 1320.0;
+/// Where the window is wide, a movie's facts go beside the player in a column this wide, so the
+/// picture keeps the height they'd take under it: when that shows it bigger, at least
+/// `SIDE_LEAST` tall, with the player at least `SIDE_INNER` wide inside, as trimming's row of
+/// buttons wants. Nothing goes under it then, so it's as tall as the page leaves.
+const SIDE_W: f32 = 240.0;
+const SIDE_GAP: f32 = 18.0;
+const SIDE_LEAST: f32 = 300.0;
+const SIDE_INNER: f32 = 480.0;
+/// What trimming adds under the transport: its row of buttons, 24 pt, and the gap over it.
+const TRIM_ROOM: f32 = 24.0 + 10.0;
+/// Trim's frame and handles, as QuickTime Player's.
+const TRIM_YELLOW: (u8, u8, u8) = (0xf6, 0xc3, 0x1c);
+/// A handle's width, inside the frame at each end.
+const HANDLE: f32 = 10.0;
 /// The skip buttons jump this far; ←/→ on the scrubber, 5 s.
 pub const SKIP: f64 = 15.0;
 pub const NUDGE: f64 = 5.0;
@@ -55,11 +72,11 @@ pub const NUDGE: f64 = 5.0;
 /// on the take's own file only, looked at as it's pressed. One whose file is away keeps Copy and
 /// Show in Finder in place, dimmed, and offers to leave the Library in Move to Trash's place. One
 /// Medio can't read is still in its place: Show in Finder shows it there, for its Get Info.
-pub fn toolbar(_s: &State, r: &Recording, l: &Look) -> El {
+pub fn toolbar(s: &State, r: &Recording, l: &Look) -> El {
     let k = &l.k;
     let away = r.gone.is_some();
     let there = r.gone.is_some_and(Gone::there);
-    let (copy, reveal, trash) = (r.id.clone(), r.id.clone(), r.id.clone());
+    let (trim, copy, reveal, trash) = (r.id.clone(), r.id.clone(), r.id.clone(), r.id.clone());
     let tool = |glyph: &'static rune::Icon, label: &str, help: &str| {
         IconButton::new(glyph).variant(IconButtonVariant::GhostMuted).label(label.to_owned()).help(help.to_owned())
     };
@@ -70,6 +87,14 @@ pub fn toolbar(_s: &State, r: &Recording, l: &Look) -> El {
         .center_y()
         .role("toolbar")
         .label("Recording")
+        .child(
+            tool(&SCISSORS, "Trim", if away { "Its file isn’t here to trim" } else if s.trimming(&r.id).is_some() { "Trimming: drag the yellow ends, or across a part to cut" } else { "Trim its ends, or cut parts out (⌘T)" })
+                .disabled(away || s.trimming(&r.id).is_some() || !s.can_trim(&r.id))
+                .on_press_tx(move |s: &mut State, tx| s.start_trim(&trim, tx))
+                .build(k)
+                .press_on_return()
+                .key("detail-trim"),
+        )
         .child(
             tool(&COPY, "Copy File", if there { "Medio can’t read its file to copy it" } else if away { "Its file isn’t here to copy" } else { "Copy the file, to paste into Finder, Mail or Messages (⌘C)" })
                 .disabled(away)
@@ -591,7 +616,9 @@ pub fn view(s: &State, r: &Recording, l: &Look, handed: bool, cx: &mut Cx<State>
     let shown = s.notices_shown().find(|(n, _)| !super::page_says(s, n, false)).filter(|_| toast > 0.0 && gone.is_none() && page_h.is_some());
     let (full, bare_h, opened) = shown.map_or((toast, toast, toast), |(n, _)| super::toast_heights(s, n, l, cx));
     // What the picture or the waveform has under a toast `t` tall, with the notes or without.
-    let left = |t: f32, notes: f32| page_h.map_or(f32::MAX, |p| p - t - notes - if r.is_video() { PICTURE_ROOM } else { AUDIO_ROOM });
+    let trim = s.trimming(&r.id);
+    let trim_room = if trim.is_some() { TRIM_ROOM } else { 0.0 };
+    let left = |t: f32, notes: f32| page_h.map_or(f32::MAX, |p| p - t - notes - trim_room - if r.is_video() { PICTURE_ROOM } else { AUDIO_ROOM });
     let least = if r.is_video() { PICTURE_LEAST } else { WAVE_MIN };
     // The first that leaves the picture or waveform its least: the toast in full, then bare (its
     // words in its tooltip and behind Details), then each with the notes giving way to badges in
@@ -662,7 +689,7 @@ pub fn view(s: &State, r: &Recording, l: &Look, handed: bool, cx: &mut Cx<State>
                 ),
         );
 
-    let mut page = col().key("detail-page").w_full().max_w(super::COLUMN).gap(18.0).child(header);
+    let mut page = col().key("detail-page").w_full().max_w(WIDE).gap(18.0).child(header);
     for (key, words) in notes.into_iter().filter(|_| !quiet) {
         let action = (key == "staged").then(|| if s.is_moving(&r.id) { super::moving(&l.k, ControlSize::Regular, false, s.moving_for(&r.id)).key("detail-move") } else { move_again(r, l, s.move_just_answered(&r.id)) });
         page = page.child(note(l, key, words, action));
@@ -735,15 +762,15 @@ pub fn view(s: &State, r: &Recording, l: &Look, handed: bool, cx: &mut Cx<State>
     // closed toast rather than leave a gap where the header was. Not with File Info open: its
     // first row of facts has that room.
     let back = if reach.is_some() && !s.facts_open { cx.layout_with("detail-header", |r| r[3]).map_or(0.0, |h| h + 18.0) } else { 0.0 };
-    let (tall, folded) = if r.is_video() {
+    let (tall, folded, side) = if let Some(v) = &r.video {
         // A toast at the page's foot takes its share too.
-        let room = PICTURE_ROOM + notes_h + toast_h;
+        let room = PICTURE_ROOM + notes_h + toast_h + trim_room;
         let facts_room = extra + if cols == 2 { FACTS_ROOM_NARROW } else { FACTS_ROOM };
         let open = s.facts_open;
         // Under a note the folded picture gives a little more, and under a toast more again, so
         // the transport stays in sight, and clear of the toast.
         let least = if toast > 0.0 { PICTURE_LEAST } else if notes_h > 0.0 { PICTURE_MIN_OPEN } else { PICTURE_MIN };
-        page_h
+        let (tall, folded) = page_h
             .map(|p| {
                 let fit = p - room - facts_room;
                 if fit >= PICTURE_FIT {
@@ -754,16 +781,32 @@ pub fn view(s: &State, r: &Recording, l: &Look, handed: bool, cx: &mut Cx<State>
                     ((p - room + back).clamp(least, PICTURE_MAX).round(), true)
                 }
             })
-            .unwrap_or((PICTURE_MIN, true))
+            .unwrap_or((PICTURE_MIN, true));
+        // Wide, the facts go beside the player where the picture shows bigger so: a tall
+        // recording, or a short window, whose picture the height under it holds back. Measured
+        // from the column and the page, which this choice doesn't change, so it never flips.
+        let ratio = if v.height > 0 { v.width as f32 / v.height as f32 } else { 16.0 / 10.0 };
+        let shown = |tall: f32, inner: f32| {
+            let w = inner.min(tall * ratio).max(0.0);
+            w * w / ratio
+        };
+        let beside = page_h.map(|p| (p - room).min(PICTURE_MAX).round()).filter(|&t| {
+            let inner = width - SIDE_W - SIDE_GAP - 40.0;
+            t >= SIDE_LEAST && inner >= SIDE_INNER && shown(t, inner) > 1.1 * shown(tall, width - 40.0)
+        });
+        match beside {
+            Some(t) => (t, false, true),
+            None => (tall, folded, false),
+        }
     } else {
-        (0.0, false)
+        (0.0, false, false)
     };
     // Said for the keyboard: focus handed back to File Info goes there only while it shows.
     s.facts_folded.set(folded);
     let levels: Arc<[f32]> = r.levels().into();
     let (h, sound) = match (&r.video, page_h) {
         (Some(v), _) => (if folded && s.facts_open { STRIP_H_OPEN } else { STRIP_H }, v.sound),
-        (None, Some(p)) if toast > 0.0 => ((p - toast_h - notes_h - AUDIO_ROOM + back).clamp(WAVE_MIN, WAVE_H).floor(), true),
+        (None, Some(p)) if toast > 0.0 => ((p - toast_h - notes_h - trim_room - AUDIO_ROOM + back).clamp(WAVE_MIN, WAVE_H).floor(), true),
         (None, _) => (WAVE_H, true),
     };
     let wave = if sound {
@@ -774,39 +817,23 @@ pub fn view(s: &State, r: &Recording, l: &Look, handed: bool, cx: &mut Cx<State>
             el().w_full().h(4.0).absolute(0.0, h / 2.0 - 2.0).child(el().h_full().w_frac(fraction).radius(2.0).fill(l.wave_played)),
         )
     };
-    let (id, step_id) = (r.id.clone(), r.id.clone());
-    let scrubber = el()
-        .key("detail-wave")
-        .w_full()
-        .h(h)
-        .cursor(rune::Cursor::Pointer)
-        .role("slider")
-        .label("Playback position")
-        .a11y_value(format!("{} of {}", format::spoken(time), format::spoken(r.seconds)))
-        .range_value(time, 0.0, r.seconds.max(0.001))
-        .help("Drag to scrub; ← and → move 5 seconds")
-        .on_step(move |s: &mut State, by: i32, _| s.skip(&step_id, by as f64 * NUDGE))
-        .on_drag(move |s: &mut State, d: &mut Drag, _| {
-            let f = if d.w > 0.0 { (d.x / d.w).clamp(0.0, 1.0) } else { 0.0 };
-            match d.phase {
-                Phase::Down | Phase::Move => {
-                    s.scrub = Some(f);
-                    s.seek(&id, f, false);
-                }
-                Phase::Up => {
-                    s.scrub = None;
-                    s.seek(&id, f, true);
-                }
-            }
-        })
-        .child(wave);
+    let bar_w = cx.layout_with("detail-wave", |r| r[2]).unwrap_or((width - 40.0 - if side { SIDE_W + SIDE_GAP } else { 0.0 }).max(1.0));
+    let scrubber = match trim {
+        Some(t) => trim_bar(r, l, t, wave, [bar_w, h], time),
+        None => scrubber(r, wave, h, time),
+    };
     let times = row()
         .key("detail-times")
         .w_full()
         .justify_between()
         .a11y_hidden()
         .child(text(format::clock(time)).font(l.tnum(12.0, 500.0)).color(k.c.text_muted))
-        .child(text(format!("−{}", format::clock((r.seconds - time).max(0.0)))).font(l.tnum(12.0, 500.0)).color(k.c.text_faint).align(Align::End));
+        .child(match trim {
+            // Trimming, how long it was and how long it will be.
+            Some(t) if t.edit.changed() => text(format!("{} → {}", format::clock(r.seconds), format::clock(t.edit.kept()))).font(l.tnum(12.0, 600.0)).color(k.c.text_base).align(Align::End),
+            Some(_) => text(format::clock(r.seconds)).font(l.tnum(12.0, 500.0)).color(k.c.text_faint).align(Align::End),
+            None => text(format!("−{}", format::clock((r.seconds - time).max(0.0)))).font(l.tnum(12.0, 500.0)).color(k.c.text_faint).align(Align::End),
+        });
 
     let (back, play, fwd) = (r.id.clone(), r.id.clone(), r.id.clone());
     let play_label = if playing { format!("Pause {}", r.title) } else { format!("Play {}", r.title) };
@@ -838,14 +865,19 @@ pub fn view(s: &State, r: &Recording, l: &Look, handed: bool, cx: &mut Cx<State>
     if r.is_video() {
         player = player.child(picture(s, r, l, tall).mb(6.0));
     }
-    let player = player.child(scrubber).child(times).child(transport);
+    let player = player.child(scrubber).child(times).child(transport).children(trim.map(|t| trim_actions(l, t)));
     let reveal = match reach {
         Some(reach) => el().pin(Some(0.0), Some(reach - 1.0), None, None),
         None => el().pin(Some(0.0), None, None, Some(0.0)),
     };
     let reveal = reveal.key("player-reveal").size(1.0, 1.0).inert().a11y_hidden();
 
-    page = page.child(col().w_full().child(player).child(reveal));
+    let player = col().child(player).child(reveal);
+    if side {
+        // The facts one to a row, beside the player and level with its top.
+        return scroll(page.child(row().key("detail-side").w_full().gap(SIDE_GAP).items_start().child(player.grow(1.0).min_w(0.0)).child(facts(r, l, 1).w(SIDE_W).min_w(SIDE_W))));
+    }
+    page = page.child(player.w_full());
     if !folded {
         let gap = sliver("player", cx);
         page = page.child(facts(r, l, cols).mt(gap));
@@ -866,6 +898,189 @@ pub fn view(s: &State, r: &Recording, l: &Look, handed: bool, cx: &mut Cx<State>
         page = page.child(col().w_full().child(facts(r, l, cols)).child(first));
     }
     scroll(page)
+}
+
+/// The scrubber: drag to play from anywhere, ← and → for 5 s.
+fn scrubber(r: &Recording, wave: El, h: f32, time: f64) -> El {
+    let (id, step_id) = (r.id.clone(), r.id.clone());
+    el().key("detail-wave")
+        .w_full()
+        .h(h)
+        .cursor(rune::Cursor::Pointer)
+        .role("slider")
+        .label("Playback position")
+        .a11y_value(format!("{} of {}", format::spoken(time), format::spoken(r.seconds)))
+        .range_value(time, 0.0, r.seconds.max(0.001))
+        .help("Drag to scrub; ← and → move 5 seconds")
+        .on_step(move |s: &mut State, by: i32, _| s.skip(&step_id, by as f64 * NUDGE))
+        .on_drag(move |s: &mut State, d: &mut Drag, _| {
+            let f = if d.w > 0.0 { (d.x / d.w).clamp(0.0, 1.0) } else { 0.0 };
+            match d.phase {
+                Phase::Down | Phase::Move => {
+                    s.scrub = Some(f);
+                    s.seek(&id, f, false);
+                }
+                Phase::Up => {
+                    s.scrub = None;
+                    s.seek(&id, f, true);
+                }
+            }
+        })
+        .child(wave)
+}
+
+/// Trimming, the scrubber is the trim bar, `w` × `h`: a yellow frame around what's kept, with a
+/// handle at each end to drag; what's left out at either end, and each part cut, dimmed under
+/// it. A drag across it chooses a part, which ⌫ cuts out; a click moves the playhead.
+fn trim_bar(r: &Recording, l: &Look, t: &crate::trim::Trim, wave: El, [w, h]: [f32; 2], time: f64) -> El {
+    let k = &l.k;
+    let length = t.edit.length.max(0.001);
+    let px = |t: f64| ((t / length).clamp(0.0, 1.0) as f32 * w).round();
+    let (sx, ex) = (px(t.edit.start), px(t.edit.end));
+    let (yr, yg, yb) = TRIM_YELLOW;
+    let yellow = super::srgb(yr, yg, yb);
+    let shade = l.card.alpha(0.74);
+    let band = |x: f32, bw: f32| el().pin(Some(x), Some(0.0), None, None).size(bw.max(0.0), h).fill(shade).inert();
+    let saving = t.saving.is_some();
+    let mut bar = el()
+        .key("detail-wave")
+        .w_full()
+        .h(h)
+        .cursor(if saving { rune::Cursor::Default } else { rune::Cursor::Pointer })
+        .role("slider")
+        .label("Trim")
+        .a11y_value(format!(
+            "Keeps {} to {}, {} of {}{}; playhead at {}",
+            format::spoken(t.edit.start),
+            format::spoken(t.edit.end),
+            format::spoken(t.edit.kept()),
+            format::spoken(r.seconds),
+            match t.edit.cuts_shown().count() {
+                0 => String::new(),
+                1 => ", 1 part cut".to_owned(),
+                n => format!(", {n} parts cut"),
+            },
+            format::spoken(time),
+        ))
+        .range_value(time, 0.0, r.seconds.max(0.001))
+        .help("Drag the yellow ends, or press I and O at the playhead. Drag across a part, then press ⌫ to cut it out.")
+        .child(wave)
+        .child(band(0.0, sx))
+        .child(band(ex, w - ex));
+    if !saving {
+        let (id, step_id) = (r.id.clone(), r.id.clone());
+        bar = bar
+            .on_step(move |s: &mut State, by: i32, _| s.skip(&step_id, by as f64 * NUDGE))
+            .on_drag(move |s: &mut State, d: &mut Drag, _| s.trim_drag(&id, None, d.phase, [d.x, d.start_x, d.dx, d.w], d.cancelled()));
+    }
+    // Each part cut: dimmed, its edges marked, the scissors in it where there's room.
+    for (a, b) in t.edit.cuts_shown() {
+        let (ax, bx) = (px(a), px(b));
+        let cw = (bx - ax).max(2.0);
+        bar = bar.child(
+            el().pin(Some(ax), Some(0.0), None, None)
+                .size(cw, h)
+                .fill(shade)
+                .inert()
+                .child(el().pin(Some(0.0), Some(0.0), None, None).size(1.5, h).fill(yellow.alpha(0.9)))
+                .child(el().pin(None, Some(0.0), Some(0.0), None).size(1.5, h).fill(yellow.alpha(0.9)))
+                .children((cw >= 18.0).then(|| row().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(icon(&SCISSORS, 12.0).color(k.c.text_muted)))),
+        );
+    }
+    // The part chosen, to cut.
+    if let Some((a, b)) = t.chosen {
+        let (ax, bx) = (px(a), px(b));
+        bar = bar.child(el().pin(Some(ax), Some(0.0), None, None).size((bx - ax).max(1.0), h).fill(yellow.alpha(0.22)).border(1.0, yellow.alpha(0.85)).radius(3.0).inert());
+    }
+    // The frame, and the playhead in it.
+    bar = bar
+        .child(el().pin(Some(sx), Some(0.0), None, None).size((ex - sx).max(HANDLE * 2.0), h).border(2.0, yellow).radius(5.0).inert())
+        .child(el().pin(Some((px(time) - 1.0).clamp(0.0, (w - 2.0).max(0.0))), Some(0.0), None, None).size(2.0, h).radius(1.0).fill(k.c.text_strong).inert());
+    // The handles, over all of it, each moving its end as far as it's dragged.
+    let handle = |start: bool| {
+        let x = if start { sx } else { (ex - HANDLE).max(sx + HANDLE) };
+        let id = r.id.clone();
+        let knob = el().pin(Some(0.0), Some(0.0), None, None)
+            .size(HANDLE, h)
+            .radius(4.0)
+            .fill(yellow)
+            .child(row().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(el().size(2.0, (h * 0.36).clamp(8.0, 22.0)).radius(1.0).fill(rune::Color::BLACK.alpha(0.45))));
+        let grip = el().key(if start { "trim-start" } else { "trim-end" })
+            .pin(Some(x), Some(0.0), None, None)
+            .size(HANDLE, h)
+            .a11y_hidden()
+            .child(knob);
+        match saving {
+            true => grip.inert(),
+            false => grip
+                .cursor(rune::Cursor::ResizeEw)
+                .on_drag(move |s: &mut State, d: &mut Drag, _| s.trim_drag(&id, Some(start), d.phase, [d.x, d.start_x, d.dx, w], d.cancelled())),
+        }
+    };
+    bar.child(handle(true)).child(handle(false))
+}
+
+/// Trimming, under the transport: Cut for the part chosen, what to do, and Cancel, Replace and
+/// Save as New Take, the default, as Return presses it. Saving, how far it is.
+fn trim_actions(l: &Look, t: &crate::trim::Trim) -> El {
+    let k = &l.k;
+    let changed = t.edit.changed();
+    let saving = t.saving;
+    let button = |label: &str, variant: ButtonVariant, help: &str| Button::new(label.to_owned()).variant(variant).control_size(ControlSize::Regular).help(help.to_owned());
+    let status = match (saving, t.chosen) {
+        (Some((done, replace)), _) => row()
+            .gap(6.0)
+            .center_y()
+            .min_w(0.0)
+            .shrink()
+            .role("status")
+            .label(format!("Saving the trimmed take, {}%", (done * 100.0).round()))
+            .child(super::spinner(14.0, k.c.icon_muted).a11y_hidden())
+            .child(
+                text(format!("{} {}%", if replace { "Replacing…" } else { "Saving…" }, (done * 100.0).round()))
+                    .font(l.tnum(12.0, 500.0))
+                    .color(k.c.text_muted)
+                    .truncate()
+                    .a11y_hidden(),
+            ),
+        (None, Some((a, b))) => row().min_w(0.0).shrink().child(text(format!("{} chosen · ⌫ cuts it", format::clock(b - a))).font(l.tnum(12.0, 500.0)).color(k.c.text_muted).truncate()),
+        (None, None) => row().min_w(0.0).shrink().child(text("Drag an end, or across a part to cut it").font(k.ty.small).color(k.c.text_faint).truncate()),
+    };
+    let busy = saving.is_some();
+    row()
+        .key("trim-actions")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            button("Cut", ButtonVariant::Neutral, "Cut out the part chosen (⌫)")
+                .icon(&SCISSORS)
+                .disabled(busy || t.chosen.is_none())
+                .on_press(|s: &mut State| {
+                    s.trim_cut();
+                })
+                .build(k)
+                .press_on_return()
+                .key("trim-cut"),
+        )
+        .child(status.grow(1.0))
+        .child(button("Cancel", ButtonVariant::Ghost, "Leave it as it was (Esc)").disabled(busy).on_press_tx(|s: &mut State, tx| s.cancel_trim(tx)).build(k).press_on_return().key("trim-cancel"))
+        .child(
+            button("Replace", ButtonVariant::Neutral, "Save the trimmed take in this one’s place: this one goes to the Trash, and ⌘Z brings it back")
+                .disabled(busy || !changed)
+                .on_press(|s: &mut State| s.save_trim(true))
+                .build(k)
+                .press_on_return()
+                .key("trim-replace"),
+        )
+        .child(
+            button("Save as New Take", ButtonVariant::Submit, "Save the trimmed take as a new one, beside this one (Return)")
+                .disabled(busy || !changed)
+                .on_press(|s: &mut State| s.save_trim(false))
+                .build(k)
+                .press_on_return()
+                .key("trim-save"),
+        )
 }
 
 /// Move Again, in the staged note: the take moved out to the folder it was saved to. Return

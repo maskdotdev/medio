@@ -791,6 +791,7 @@ pub const UNMOVED: &str = "Couldn’t move the recording";
 /// The toast when Rename or Move to Trash waits for a Move Again on its way: it turns, as the
 /// move hasn't answered yet.
 pub const STILL_MOVING: &str = "Still moving the recording";
+pub const STILL_TRIMMING: &str = "Still saving the trimmed take";
 /// The toast while Rename's work on a take's file takes its disk a while (`State::renaming_file`).
 pub const RENAMING: &str = "Renaming…";
 /// The toast when Move to Trash, Move Again or Rename waits for a rename on its way.
@@ -932,6 +933,8 @@ pub struct State {
     pub playback: Option<Playback>,
     /// Pointer position over the detail waveform while scrubbing, 0..1.
     pub scrub: Option<f32>,
+    /// A take being trimmed on its page: its ends, its cuts and the steps back (⌘T).
+    pub trim: Option<crate::trim::Trim>,
     /// A passing confirmation or warning; it goes by itself.
     pub notice: Option<Notice>,
     /// A failure that stays until it's seen. Kept apart from `notice`, so a routine "Copied"
@@ -1237,6 +1240,7 @@ pub fn init() -> State {
         library: Vec::new(),
         playback: None,
         scrub: None,
+        trim: None,
         notice: None,
         alert: None,
         quitting: false,
@@ -1414,6 +1418,10 @@ impl State {
     pub fn open(&mut self, screen: Screen) {
         // Locate's question is about the page it was asked on: it goes with it.
         if screen != self.screen {
+            // A trim is the page's: it goes with it, unless it's being saved.
+            if self.trim.as_ref().is_some_and(|t| t.saving.is_none() && screen != Screen::Detail(t.id.clone())) {
+                self.trim = None;
+            }
             self.use_ask = None;
             // Where Locate was is on the page left: a refusal's Choose Another… goes with it. So is
             // what a toast that follows gives focus back to: closed here, the page's own first.
@@ -2626,7 +2634,7 @@ impl State {
     }
 
     pub fn start_rename(&mut self, id: &str, at: RenameAt) {
-        if self.still_moving(id) || self.still_renaming(id) {
+        if self.still_moving(id) || self.still_renaming(id) || self.still_trimming(id) {
             return;
         }
         let Some(r) = self.library.iter().find(|r| r.id == id) else { return };
@@ -3073,7 +3081,7 @@ impl State {
     /// The demo moves it 1.2 s later, by its name alone, as a disk that copies it out whole might,
     /// so Moving… shows once its 0.4 s have passed; then it hands focus on as an answer would.
     pub fn move_out(&mut self, id: &str) {
-        if self.is_moving(id) || self.still_renaming(id) {
+        if self.is_moving(id) || self.still_renaming(id) || self.still_trimming(id) {
             return;
         }
         let Some(take) = self.library.iter().find(|r| r.id == id).cloned() else { return };
@@ -3108,6 +3116,16 @@ impl State {
             self.notify(STILL_MOVING, "Medio is moving it into its folder. Try again once it’s there.", None, false);
         }
         moving
+    }
+
+    /// Whether the take's trim is being saved, said where it is: what acts on its file waits for
+    /// the copy reading it to finish.
+    fn still_trimming(&mut self, id: &str) -> bool {
+        let saving = self.trim_saving(id);
+        if saving {
+            self.notify(STILL_TRIMMING, "Medio is copying the parts kept into a new take. Try again once it’s saved.", None, false);
+        }
+        saving
     }
 
     /// Move Again answered for `id`. Focus on its button, which goes as its take moves out or
@@ -3230,8 +3248,11 @@ impl State {
 
     /// Moves a take to the Trash at once, as Finder does: Undo (⌘Z) brings it back.
     pub fn trash(&mut self, id: &str) {
-        if self.still_moving(id) || self.still_renaming(id) {
+        if self.still_moving(id) || self.still_renaming(id) || self.still_trimming(id) {
             return;
+        }
+        if self.trim.as_ref().is_some_and(|t| t.id == id) {
+            self.trim = None;
         }
         if self.renaming.as_ref().is_some_and(|(r, _)| r == id) {
             self.renaming = None;
@@ -4508,12 +4529,21 @@ impl State {
         if self.playback.as_ref().is_none_or(|p| p.id != id) && (self.still_renaming(id) || self.still_moving(id)) {
             return;
         }
+        let keep = self.trim.as_ref().filter(|t| t.id == id).map(|t| t.edit.clone());
         let Some(player) = self.ensure_player(id) else { return };
         if player.is_playing() {
             player.pause();
         } else {
-            if ended {
-                player.seek(0.0);
+            match keep {
+                // Trimming, it plays what's kept: from its start, at its end or before it.
+                Some(e) if ended || e.ended(player.time()) || player.time() < e.start => player.seek(e.start),
+                Some(e) => {
+                    if let Some(to) = e.skip(player.time()) {
+                        player.seek(to);
+                    }
+                }
+                None if ended => player.seek(0.0),
+                None => {}
             }
             player.play();
         }
@@ -4542,6 +4572,283 @@ impl State {
         if let Some(p) = self.playback.take() {
             p.player.pause();
         }
+    }
+
+    // Trim
+
+    /// The take's trim, while its page has one.
+    pub fn trimming(&self, id: &str) -> Option<&crate::trim::Trim> {
+        self.trim.as_ref().filter(|t| t.id == id)
+    }
+
+    /// Whether the take's trim is being saved: its file is being read, so nothing moves it.
+    pub fn trim_saving(&self, id: &str) -> bool {
+        self.trimming(id).is_some_and(|t| t.saving.is_some())
+    }
+
+    /// Whether Trim can start on the take: one whose file is here, long enough to cut, and not on
+    /// its way to a new name or folder.
+    pub fn can_trim(&self, id: &str) -> bool {
+        self.trim.as_ref().is_none_or(|t| t.saving.is_none())
+            && !self.is_renaming(id)
+            && !self.is_moving(id)
+            && self.library.iter().any(|r| r.id == id && r.gone.is_none() && r.seconds >= 2.0 * crate::trim::LEAST)
+    }
+
+    /// Trim (⌘T): the take's scrubber becomes a bar with an end to drag at each side, and a part
+    /// dragged across it can be cut out. Focus goes to the bar, whose keys do the rest.
+    pub fn start_trim(&mut self, id: &str, tx: &mut Tx) {
+        if self.trimming(id).is_some() {
+            tx.focus("detail-wave", tx.by_keys() || tx.focus_visible());
+            return;
+        }
+        if !self.can_trim(id) {
+            return;
+        }
+        let Some(seconds) = self.library.iter().find(|r| r.id == id).map(|r| r.seconds) else { return };
+        self.cancel_rename();
+        self.trim = Some(crate::trim::Trim::new(id, seconds));
+        tx.focus("detail-wave", tx.by_keys() || tx.focus_visible());
+    }
+
+    /// Cancel: the take as it was, its trim let go. Not while it's being saved.
+    pub fn cancel_trim(&mut self, tx: &mut Tx) {
+        if self.trim.as_ref().is_some_and(|t| t.saving.is_none()) {
+            self.trim = None;
+            tx.focus("detail-trim", tx.focus_visible());
+        }
+    }
+
+    /// I and O: the start, or the end, where the playhead is.
+    pub fn trim_end_here(&mut self, start: bool) {
+        let Some(id) = self.trim.as_ref().filter(|t| t.saving.is_none()).map(|t| t.id.clone()) else { return };
+        let at = self.play_time(&id);
+        if let Some(trim) = &mut self.trim {
+            trim.chosen = None;
+            trim.step(|e| {
+                if start { e.set_start(at) } else { e.set_end(at) }
+                true
+            });
+        }
+    }
+
+    /// ⌫: the part dragged across, cut out. Whether there was one to cut.
+    pub fn trim_cut(&mut self) -> bool {
+        let Some(trim) = self.trim.as_mut().filter(|t| t.saving.is_none()) else { return false };
+        let Some((a, b)) = trim.chosen.take() else { return false };
+        trim.step(|e| e.cut(a, b));
+        true
+    }
+
+    /// ⌘Z while trimming: back a step. Whether there was one.
+    pub fn trim_undo(&mut self) -> bool {
+        self.trim.as_mut().filter(|t| t.saving.is_none()).is_some_and(crate::trim::Trim::undo)
+    }
+
+    /// A drag on the trim bar, `w` wide, at `x` from its leading edge (from `from` where it
+    /// began), or on an end's handle (`end`, the start's for true), `dx` from where it began:
+    /// from an end, that end, with the picture showing where it is; from anywhere else, the
+    /// playhead, choosing the part dragged across once it moves. A click, without moving, only
+    /// moves the playhead. A cancelled drag leaves the trim as it was.
+    pub fn trim_drag(&mut self, id: &str, end: Option<bool>, phase: rune::Phase, [x, from, dx, w]: [f32; 4], cancelled: bool) {
+        use crate::trim::Grab;
+        use rune::Phase;
+        /// How near an end, in points, a press takes hold of it.
+        const GRIP: f32 = 8.0;
+        let Some(trim) = self.trim.as_mut().filter(|t| t.id == id && t.saving.is_none()) else { return };
+        let length = trim.edit.length;
+        if length <= 0.0 || w <= 0.0 {
+            return;
+        }
+        let at = |x: f32| (x / w).clamp(0.0, 1.0) as f64 * length;
+        let px = |t: f64| (t / length) as f32 * w;
+        let t = at(x);
+        let to = match phase {
+            Phase::Down => {
+                let (from_start, from_end) = ((x - px(trim.edit.start)).abs(), (x - px(trim.edit.end)).abs());
+                let grab = match end {
+                    Some(true) => Grab::Start,
+                    Some(false) => Grab::End,
+                    None if from_start <= GRIP && from_start <= from_end => Grab::Start,
+                    None if from_end <= GRIP => Grab::End,
+                    None => Grab::Choose(t),
+                };
+                trim.before = Some(trim.edit.clone());
+                trim.grab = Some(grab);
+                match grab {
+                    Grab::Start => trim.edit.start,
+                    Grab::End => trim.edit.end,
+                    Grab::Choose(_) => {
+                        trim.chosen = None;
+                        t
+                    }
+                }
+            }
+            Phase::Move | Phase::Up => match trim.grab {
+                // A handle moves its end by as far as it's dragged, wherever it's drawn now.
+                Some(Grab::Start) => {
+                    let t = match (end, &trim.before) {
+                        (Some(_), Some(was)) => was.start + (dx / w) as f64 * length,
+                        _ => t,
+                    };
+                    trim.edit.set_start(t);
+                    trim.chosen = None;
+                    trim.edit.start
+                }
+                Some(Grab::End) => {
+                    let t = match (end, &trim.before) {
+                        (Some(_), Some(was)) => was.end + (dx / w) as f64 * length,
+                        _ => t,
+                    };
+                    trim.edit.set_end(t);
+                    trim.chosen = None;
+                    trim.edit.end
+                }
+                Some(Grab::Choose(began)) => {
+                    if (x - from).abs() > 3.0 {
+                        let (a, b) = (began.min(t).max(trim.edit.start), began.max(t).min(trim.edit.end));
+                        trim.chosen = (b - a >= crate::trim::LEAST).then_some((a, b));
+                    }
+                    t
+                }
+                None => return,
+            },
+        };
+        let up = phase == Phase::Up;
+        if up {
+            trim.grab = None;
+            match trim.before.take() {
+                Some(was) if cancelled => {
+                    trim.edit = was;
+                    trim.chosen = None;
+                }
+                Some(was) if was != trim.edit => trim.past.push(was),
+                _ => {}
+            }
+        }
+        self.scrub = (!up).then_some((to / length) as f32);
+        if !(up && cancelled) {
+            self.seek(id, (to / length) as f32, up);
+        }
+    }
+
+    /// Save as New Take, or Replace: the parts kept copied into a new take beside this one, in
+    /// its folder. Replace moves this one to the Trash once the new one is saved: Undo (⌘Z)
+    /// brings it back.
+    pub fn save_trim(&mut self, replace: bool) {
+        let Some(trim) = self.trim.as_ref().filter(|t| t.saving.is_none() && t.edit.changed()) else { return };
+        let (id, edit) = (trim.id.clone(), trim.edit.clone());
+        if self.still_renaming(&id) || self.still_moving(&id) {
+            return;
+        }
+        // Only the take's own file is cut: one moved or replaced since is found out here.
+        if !self.verify(&id, Some("Couldn’t save the trimmed take")) {
+            self.trim = None;
+            return;
+        }
+        let Some(from) = self.library.iter().find(|r| r.id == id).cloned() else { return };
+        let draft = self.trimmed_draft(&from, &edit, replace);
+        if let Some(p) = self.playback.as_ref().filter(|p| p.id == id) {
+            p.player.pause();
+        }
+        if let Some(trim) = &mut self.trim {
+            trim.saving = Some((0.0, replace));
+            trim.chosen = None;
+        }
+        if !self.demo {
+            self.engine.trim(from, draft, edit.keep(), replace);
+        }
+    }
+
+    /// The new take a trim makes, as it's begun: beside the take in its folder, named for it,
+    /// "Trimmed" (Replace keeps its title), listed beside it, with its waveform cut to match.
+    fn trimmed_draft(&self, from: &Recording, edit: &crate::trim::Edit, replace: bool) -> Recording {
+        let dir = from.path.parent().unwrap_or(Path::new("/"));
+        let stem = from.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| from.title.clone());
+        let ext = from.path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+        let path = library::fresh_path(dir, &crate::trim::title(&stem), &ext);
+        let len = path.file_stem().map_or(0, |s| s.to_string_lossy().len());
+        let mut now = format::now_unix();
+        while self.library.iter().any(|r| r.id == format!("{now}-{len}")) {
+            now += 1;
+        }
+        Recording {
+            id: format!("{now}-{len}"),
+            title: if replace { from.title.clone() } else { crate::trim::title(&from.title) },
+            path,
+            seconds: edit.kept(),
+            bytes: 0,
+            wave: edit.wave(&from.wave),
+            stopped: None,
+            file: None,
+            disk: None,
+            may_not_play: false,
+            renamed: 0,
+            gone: None,
+            ..from.clone()
+        }
+    }
+
+    /// Trim's new take is saved: listed beside the take it came from, and its page opens in that
+    /// one's place. Replace moves that one to the Trash, whose toast has its Undo.
+    fn trimmed(&mut self, from: &str, take: Recording, tagged: bool, unmoved: Option<std::io::Error>, replace: bool, tx: &mut Tx) {
+        let id = take.id.clone();
+        if !tagged {
+            self.untagged.push(id.clone());
+        }
+        let (path, title, line) = (take.path.clone(), take.title.clone(), format!("{} · {}", format::clock(take.seconds), format::bytes(take.bytes)));
+        let spoken = format!("{}, {}", format::spoken(take.seconds), format::bytes(take.bytes));
+        self.made.push(id.clone());
+        let at = self.library.iter().position(|r| r.id == from).unwrap_or(0);
+        self.library.insert(at, take);
+        self.ensure_thumb(&id);
+        if !self.demo {
+            self.engine.save_library(&self.library);
+        }
+        if self.trim.as_ref().is_some_and(|t| t.id == from) {
+            self.trim = None;
+        }
+        let here = self.screen == Screen::Detail(from.to_owned());
+        if here {
+            self.stop_playback_of(from);
+            self.open_take(&id, tx);
+        }
+        match unmoved {
+            // Kept in a temporary folder: the take it came from stays, whatever was asked.
+            Some(e) => self.kept_in_stage(&id, &path, &e),
+            None if replace => self.trash(from),
+            None => {
+                self.notify(&format!("Saved “{title}”"), &line, (!here).then(|| NoticeAction::Take(id.clone())), false);
+                if let Some(n) = self.notice.as_mut().filter(|n| n.title.starts_with("Saved")) {
+                    n.spoken = Some(spoken);
+                }
+            }
+        }
+    }
+
+    /// Trimming, playback keeps to what's kept: over each cut, and it stops at the end. A drag on
+    /// the bar has the playhead where the pointer is.
+    /// How long until it next has to look, while it plays.
+    fn keep_to_trim(&mut self) -> Option<f64> {
+        let clock = self.clock;
+        let trim = self.trim.as_mut().filter(|t| t.grab.is_none() && t.saving.is_none())?;
+        let player = self.playback.as_ref().filter(|p| p.id == trim.id && p.player.is_playing()).map(|p| &p.player)?;
+        let t = player.time();
+        if trim.edit.ended(t) {
+            player.pause();
+            player.seek(trim.edit.end);
+            return None;
+        }
+        if let Some(to) = trim.edit.skip(t) {
+            // A seek still on its way isn't asked for again.
+            if !trim.jumped.is_some_and(|(was, when)| was == to && clock - when < 0.5) {
+                player.seek(to);
+                trim.jumped = Some((to, clock));
+            }
+            return Some(0.03);
+        }
+        let next = trim.edit.cuts_shown().map(|c| c.0).chain([trim.edit.end]).filter(|&b| b > t).fold(f64::INFINITY, f64::min);
+        Some(next - t)
     }
 
     // Frame loop
@@ -4599,6 +4906,10 @@ impl State {
             }
             changed = true;
             self.apply(msg, tx);
+        }
+        // Trimming, playback keeps to what's kept, woken as it reaches the next cut or the end.
+        if let Some(wait) = self.keep_to_trim() {
+            tx.wake_after(std::time::Duration::from_secs_f64(wait.clamp(0.004, 0.25)));
         }
         // The Record page says the room left where the next take goes, for either kind, read
         // every 2 s off the UI thread, so switching kinds has it already.
@@ -5444,6 +5755,19 @@ impl State {
                 }
                 self.update_tray();
             }
+            Msg::Trimming(id, done) => {
+                if let Some((p, _)) = self.trim.as_mut().filter(|t| t.id == id).and_then(|t| t.saving.as_mut()) {
+                    *p = done;
+                }
+            }
+            Msg::Trimmed { from, take, tagged, unmoved, replace } => self.trimmed(&from, take, tagged, unmoved, replace, tx),
+            Msg::TrimFailed(id, e) => {
+                // Its trim stays, as it was, to try again or cancel.
+                if let Some(trim) = self.trim.as_mut().filter(|t| t.id == id) {
+                    trim.saving = None;
+                }
+                self.notify_failure("Couldn’t save the trimmed take", &e, None);
+            }
             Msg::MovedOut(moved, tagged, plays) => {
                 let id = moved.id.clone();
                 self.moved_out(moved, tagged, plays);
@@ -5665,7 +5989,7 @@ impl State {
         let (away, there) = (gone.is_some(), gone.is_some_and(library::Gone::there));
         let staged = open.is_some_and(|r| r.gone.is_none() && library::meant_path(&r.path).is_some());
         let undo = self.undo.as_ref().filter(|_| self.renaming.is_none() && self.restoring.is_none()).map(|t| t.take.gone.is_some());
-        crate::MenuState { record, hotkey: self.prefs.shortcut().filter(|_| self.hotkey_bound), undo, away, there, staged, moving: take.is_some_and(|id| self.is_moving(id)), renaming: take.is_some_and(|id| self.is_renaming(id)), take: take.is_some(), playing: take.is_some_and(|id| self.playing(id)), sidebar: self.sidebar.is_open(), blocked: self.blocked_fix(), error: self.last_error.is_some() }
+        crate::MenuState { record, hotkey: self.prefs.shortcut().filter(|_| self.hotkey_bound), undo, away, there, staged, moving: take.is_some_and(|id| self.is_moving(id)), renaming: take.is_some_and(|id| self.is_renaming(id)), trim: take.is_some_and(|id| self.trimming(id).is_none() && self.can_trim(id)), take: take.is_some(), playing: take.is_some_and(|id| self.playing(id)), sidebar: self.sidebar.is_open(), blocked: self.blocked_fix(), error: self.last_error.is_some() }
     }
 
     /// What File › Record becomes while recording can't start: the step that unblocks it.

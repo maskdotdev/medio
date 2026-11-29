@@ -294,6 +294,62 @@ pub fn scene_detail(s: &mut State) {
     s.demo_position = Some(("demo-2".into(), 84.0));
 }
 
+/// A screen recording being trimmed: its start and end in, a part cut from the middle, another
+/// chosen to cut, the playhead in it.
+pub fn scene_trim(s: &mut State) {
+    trimming(s, "demo-8", 130.0, |t| {
+        t.edit.set_start(12.0);
+        t.edit.set_end(181.5);
+        t.edit.cut(58.0, 84.0);
+        t.chosen = Some((118.0, 141.0));
+    });
+}
+
+/// A tall recording, of a window narrower than it's high, being trimmed: where the window is
+/// wide, its facts go beside the player and the picture takes the height they'd take under it.
+pub fn scene_trim_tall(s: &mut State) {
+    scene_trim(s);
+    tall(s);
+}
+
+/// The tall recording's page, not trimming.
+pub fn scene_video_tall(s: &mut State) {
+    scene_video_detail(s);
+    tall(s);
+}
+
+fn tall(s: &mut State) {
+    if let Some(v) = s.library.iter_mut().find(|r| r.id == "demo-8").and_then(|r| r.video.as_mut()) {
+        (v.width, v.height) = (572, 1050);
+    }
+}
+
+/// A sound being trimmed, by its waveform: its start in, and a part cut.
+pub fn scene_trim_audio(s: &mut State) {
+    trimming(s, "demo-2", 84.0, |t| {
+        t.edit.set_start(6.5);
+        t.edit.cut(40.0, 58.0);
+    });
+}
+
+/// A trim being saved as a new take: its buttons wait, and it says how far it is.
+pub fn scene_trim_saving(s: &mut State) {
+    scene_trim(s);
+    if let Some(t) = &mut s.trim {
+        t.chosen = None;
+        t.saving = Some((0.42, false));
+    }
+}
+
+fn trimming(s: &mut State, id: &str, at: f64, f: impl FnOnce(&mut crate::trim::Trim)) {
+    s.screen = Screen::Detail(id.into());
+    s.demo_position = Some((id.into(), at));
+    let Some(seconds) = s.library.iter().find(|r| r.id == id).map(|r| r.seconds) else { return };
+    let mut t = crate::trim::Trim::new(id, seconds);
+    f(&mut t);
+    s.trim = Some(t);
+}
+
 /// Takes whose files can't be had: one saved on a disk that isn't connected, one moved in Finder,
 /// one Medio isn't allowed to read and one in a folder macOS keeps Medio out of. Their rows say so,
 /// and in Play's place is each one's way on.

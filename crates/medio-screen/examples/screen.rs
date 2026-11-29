@@ -4,6 +4,7 @@
 //! cargo run -p medio-screen --example screen -- displays
 //! cargo run -p medio-screen --example screen -- apps
 //! cargo run -p medio-screen --example screen -- record 5 /tmp/take.mp4 [h264|hevc|prores|proreshq] [fps] [720|1080|native] [area|app:BUNDLE_ID]
+//! cargo run -p medio-screen --example screen -- cut /tmp/take.mp4 /tmp/cut.mp4 1.5-4,6-8.25
 //! ```
 //! `area` records only the middle 60% of the display; `app:` only that app's windows, cut to fit them.
 //! Recording needs Screen Recording permission for the app that runs this
@@ -72,7 +73,18 @@ fn main() {
                 Err(e) => println!("failed: {e}"),
             }
         }
-        _ => eprintln!("usage: screen displays | record SECONDS PATH [codec] [fps] [res] [area|app:BUNDLE_ID]"),
+        Some("cut") => {
+            // Parts to keep as START-END,START-END in seconds.
+            let (from, to) = (std::path::PathBuf::from(&args[1]), std::path::PathBuf::from(&args[2]));
+            let keep: Vec<(f64, f64)> = args[3].split(',').filter_map(|p| p.split_once('-')).map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap())).collect();
+            let _ = std::fs::remove_file(&to);
+            let started = std::time::Instant::now();
+            match medio_screen::cut(&from, &to, &keep, |p| println!("{:.0}%", p * 100.0)) {
+                Ok(seconds) => println!("cut to {} · {seconds:.3}s · {} bytes in {:.2}s", to.display(), std::fs::metadata(&to).map_or(0, |m| m.len()), started.elapsed().as_secs_f64()),
+                Err(e) => println!("failed: {e}"),
+            }
+        }
+        _ => eprintln!("usage: screen displays | record SECONDS PATH [codec] [fps] [res] [area|app:BUNDLE_ID] | cut FROM TO START-END,..."),
     }
 }
 

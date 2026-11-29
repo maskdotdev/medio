@@ -187,6 +187,14 @@ pub enum Msg {
     Saved(Recording, bool, Option<std::io::Error>),
     /// A take couldn't be saved: why, and what its recorder wrote, where that was kept.
     SaveFailed(Failure, Option<Kept>),
+    /// How far Trim's copy of a take is, from 0 to 1: the take trimmed.
+    Trimming(String, f32),
+    /// Trim's new take is whole on disk, beside the take it was trimmed from: whether it carries
+    /// its own entry, why it's still in its stage where it couldn't be moved out, and whether
+    /// it replaces the take, which goes to the Trash now.
+    Trimmed { from: String, take: Recording, tagged: bool, unmoved: Option<std::io::Error>, replace: bool },
+    /// Trim couldn't make the new take: the take trimmed, and why. Nothing was kept.
+    TrimFailed(String, Failure),
     /// Move Again took a take kept in its stage out to its folder: the take as it is there,
     /// whether its tag was written, which a disk without tags can't keep, and whether it plays.
     MovedOut(Recording, bool, bool),
@@ -924,6 +932,55 @@ impl Engine {
                 }
                 Err((e, kept)) => post.send(Msg::SaveFailed(e, kept)),
             }
+        });
+    }
+
+    /// Trim: the parts of `from` that `keep` names, copied into a new take beside it, `draft`
+    /// (`medio_screen::cut`, which encodes nothing again). Written in a stage of its own and
+    /// moved out to its name as a recording is: never over another file, and tagged with its
+    /// entry. How far the copy is goes to the page as it goes; `replace` comes back with the take.
+    pub fn trim(&self, from: Recording, draft: Recording, keep: Vec<(f64, f64)>, replace: bool) {
+        let (post, handoffs) = (self.post(), self.handoffs.clone());
+        spawn("medio-trim", move || {
+            let id = from.id.clone();
+            let failed = |e: Failure| Msg::TrimFailed(id.clone(), e);
+            let stage = match make_stage(&draft) {
+                Ok(stage) => stage,
+                Err(e) => return post.send(failed(e)),
+            };
+            let staged = stage.file(&draft.path);
+            let mut told = -1.0f32;
+            let tell = |p: f32| {
+                if p - told >= 0.02 || (p >= 1.0 && told < 1.0) {
+                    told = p;
+                    post.send(Msg::Trimming(id.clone(), p));
+                }
+            };
+            let seconds = match medio_screen::cut(&from.path, &staged, &keep, tell) {
+                Ok(seconds) => seconds,
+                Err(e) => {
+                    stage.discard(&staged);
+                    return post.send(failed(Failure { words: "Medio couldn’t copy the parts kept into a new file. Check that the disk has room, then try again.".into(), system: Some(e.to_string()) }));
+                }
+            };
+            let mut output = match stage.hold(&staged) {
+                Ok(output) => output,
+                Err((stage, e)) => {
+                    stage.discard(&staged);
+                    return post.send(failed(Failure { words: "Medio couldn’t open the new file it made. Try again.".into(), ..unheld(&staged, &e) }));
+                }
+            };
+            output.mark(&draft);
+            let take = Recording { seconds, bytes: output.bytes().unwrap_or_default(), ..draft.clone() };
+            let Some(made) = output.publish(&draft.path, Some(&take)) else {
+                return post.send(failed(Failure { words: "Its new file was moved or deleted before Medio could add it to the Library.".into(), system: Some(draft.path.display().to_string()) }));
+            };
+            let take = Recording { file: Some(made.file), disk: made.disk, path: made.path, bytes: made.bytes, ..take };
+            let tagged = output.tag(&take);
+            if !tagged && let Some(handoff) = output.hand_off(&take) {
+                handoffs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(handoff);
+            }
+            post.send(Msg::Trimmed { from: id.clone(), take, tagged, unmoved: made.unmoved, replace })
         });
     }
 
