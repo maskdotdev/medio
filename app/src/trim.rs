@@ -1,26 +1,34 @@
-//! A take's trim as its page makes it: where it starts and ends, and the parts cut out between.
-//! Nothing here touches a file. Save hands what's kept to the engine, which copies those parts
-//! into a new file without encoding them again (`medio_screen::cut`).
+//! A take's trim as its page makes it: where it starts and ends, the parts cut out between, and
+//! the parts that play faster or slower. Nothing here touches a file. Save hands what's kept to
+//! the engine, which copies those parts into a new file without encoding them again, or encodes
+//! the take again where a part plays at another speed (`medio_screen::cut`).
+
+pub use medio_screen::Part;
 
 /// No part shorter than this is cut, and nothing shorter is kept: a slip of the pointer isn't an
 /// edit, and a take always has something in it.
 pub const LEAST: f64 = 0.1;
 
-/// The trim: the take's `length`, where it starts and ends now, and the parts cut out between,
-/// in order and apart. A cut the ends have moved past stays, so moving an end back brings it
-/// back; only the part of it between the ends counts.
+/// The speeds a part can be given, slowest first.
+pub const SPEEDS: [f64; 6] = [0.5, 1.0, 1.5, 2.0, 4.0, 8.0];
+
+/// The trim: the take's `length`, where it starts and ends now, the parts cut out between, in
+/// order and apart, and the parts that play at another speed, in order and apart. A cut or a
+/// speed the ends have moved past stays, so moving an end back brings it back; only the part of
+/// it between the ends counts.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Edit {
     pub length: f64,
     pub start: f64,
     pub end: f64,
     pub cuts: Vec<(f64, f64)>,
+    pub speeds: Vec<Part>,
 }
 
 impl Edit {
     pub fn new(length: f64) -> Edit {
         let length = if length.is_finite() { length.max(0.0) } else { 0.0 };
-        Edit { length, start: 0.0, end: length, cuts: Vec::new() }
+        Edit { length, start: 0.0, end: length, cuts: Vec::new(), speeds: Vec::new() }
     }
 
     /// The parts kept, in order: from the start to the end, less the cuts.
@@ -28,14 +36,102 @@ impl Edit {
         parts(self.start, self.end, &self.cuts)
     }
 
-    /// How long the take is once trimmed.
+    /// The parts kept, each at its speed: those of [`Edit::keep`], split where a speed starts or
+    /// ends.
+    pub fn pieces(&self) -> Vec<Part> {
+        let mut out = Vec::new();
+        for (a, b) in self.keep() {
+            let mut at = a;
+            for s in self.speeds.iter().filter(|s| s.end > a && s.start < b) {
+                let (from, to) = (s.start.max(a), s.end.min(b));
+                if from > at {
+                    out.push(Part::new(at, from));
+                }
+                out.push(Part { start: from, end: to, rate: s.rate });
+                at = to;
+            }
+            if b > at {
+                out.push(Part::new(at, b));
+            }
+        }
+        out
+    }
+
+    /// How long the take plays once trimmed, each part at its speed.
     pub fn kept(&self) -> f64 {
-        self.keep().iter().map(|(a, b)| b - a).sum()
+        self.pieces().iter().map(Part::length).sum()
     }
 
     /// Whether it's any different from the take as it is.
     pub fn changed(&self) -> bool {
-        self.start > 0.0 || self.end < self.length || self.cuts_shown().next().is_some()
+        self.start > 0.0 || self.end < self.length || self.cuts_shown().next().is_some() || self.retimed()
+    }
+
+    /// Whether a part kept plays at another speed, so saving encodes the take again.
+    pub fn retimed(&self) -> bool {
+        self.pieces().iter().any(Part::retimed)
+    }
+
+    /// The speeds between the ends, cut to them: what the bar shows.
+    pub fn speeds_shown(&self) -> impl Iterator<Item = Part> + '_ {
+        self.speeds.iter().map(|s| Part { start: s.start.max(self.start), end: s.end.min(self.end), rate: s.rate }).filter(|s| s.end > s.start)
+    }
+
+    /// How fast the take plays at `t`.
+    pub fn rate_at(&self, t: f64) -> f64 {
+        self.speeds.iter().find(|s| t >= s.start && t < s.end).map_or(1.0, |s| s.rate)
+    }
+
+    /// The speed all of `a`..`b` plays at, or None where it plays at more than one.
+    pub fn rate_of(&self, a: f64, b: f64) -> Option<f64> {
+        let (a, b) = (a.min(b), a.max(b));
+        // The speed changes only where one starts or ends.
+        let split = self.speeds.iter().flat_map(|s| [s.start, s.end]).any(|x| x > a + 1e-9 && x < b - 1e-9);
+        (!split).then(|| self.rate_at(a))
+    }
+
+    /// Plays `a`..`b` at `rate`, and whether it changed anything: 1 plays it as recorded. Only
+    /// the part between the ends is given it, and none too short to be meant.
+    pub fn set_speed(&mut self, a: f64, b: f64, rate: f64) -> bool {
+        let (a, b) = (a.min(b).max(self.start), a.max(b).min(self.end));
+        if (b - a).partial_cmp(&LEAST).is_none_or(std::cmp::Ordering::is_lt) || !rate.is_finite() {
+            return false;
+        }
+        let rate = rate.clamp(Part::SLOWEST, Part::FASTEST);
+        let mut next = Vec::with_capacity(self.speeds.len() + 2);
+        for &s in &self.speeds {
+            if s.end <= a || s.start >= b {
+                next.push(s);
+                continue;
+            }
+            // What's left of a speed the part lands in, either side of it, unless only a sliver.
+            if a - s.start >= LEAST / 2.0 {
+                next.push(Part { end: a, ..s });
+            }
+            if s.end - b >= LEAST / 2.0 {
+                next.push(Part { start: b, ..s });
+            }
+        }
+        if (rate - 1.0).abs() > 1e-6 {
+            next.push(Part { start: a, end: b, rate });
+        }
+        next.sort_by(|x, y| x.start.total_cmp(&y.start));
+        // Speeds that meet at the same rate are one.
+        let mut joined: Vec<Part> = Vec::with_capacity(next.len());
+        for s in next {
+            match joined.last_mut() {
+                Some(last) if last.rate == s.rate && s.start <= last.end + 1e-9 => last.end = last.end.max(s.end),
+                _ => joined.push(s),
+            }
+        }
+        let changed = joined != self.speeds;
+        self.speeds = joined;
+        changed
+    }
+
+    /// The next place after `t` where the speed changes, if one comes before the end.
+    pub fn next_speed(&self, t: f64) -> Option<f64> {
+        self.speeds.iter().flat_map(|s| [s.start, s.end]).filter(|&x| x > t + 1e-6 && x < self.end).fold(None, |m, x| Some(m.map_or(x, |m: f64| m.min(x))))
     }
 
     /// The cuts between the ends, cut to them: what the bar shows, and what's left out.
@@ -97,18 +193,28 @@ impl Edit {
         t >= self.end - 0.02 || self.cuts_shown().any(|(a, b)| t >= a && b >= self.end)
     }
 
-    /// `wave`, drawn over the whole take, cut to the parts kept.
+    /// `wave`, drawn over the whole take, cut to the parts kept, each as long as it plays: a part
+    /// twice as fast has half its bars, each the louder of two.
     pub fn wave(&self, wave: &[u8]) -> Vec<u8> {
         if self.length <= 0.0 || wave.is_empty() {
             return Vec::new();
         }
         let n = wave.len() as f64;
         let at = |t: f64| ((t / self.length * n).round() as usize).min(wave.len());
-        self.keep().into_iter().flat_map(|(a, b)| {
-            let (i, j) = (at(a), at(b));
+        self.pieces().into_iter().flat_map(|p| {
+            let (i, j) = (at(p.start), at(p.end));
             // A part too short for a bar of its own still has one.
             let j = j.max((i + 1).min(wave.len()));
-            wave[i.min(j)..j].iter().copied()
+            let bars = &wave[i.min(j)..j];
+            if !p.retimed() || bars.is_empty() {
+                return bars.to_vec();
+            }
+            let count = (bars.len() as f64 / p.rate).round().max(1.0) as usize;
+            (0..count).map(|k| {
+                let from = (k * bars.len() / count).min(bars.len() - 1);
+                let to = ((k + 1) * bars.len() / count).clamp(from + 1, bars.len());
+                bars[from..to].iter().copied().max().unwrap_or(0)
+            }).collect()
         }).collect()
     }
 }
@@ -420,6 +526,79 @@ mod tests {
         assert!(t.undo());
         assert!(!t.edit.changed());
         assert!(!t.undo());
+    }
+
+    #[test]
+    fn a_part_at_another_speed_plays_for_as_long_as_its_speed_says() {
+        let mut e = Edit::new(10.0);
+        assert!(e.set_speed(2.0, 6.0, 2.0));
+        assert_eq!(e.pieces(), vec![Part::new(0.0, 2.0), Part { start: 2.0, end: 6.0, rate: 2.0 }, Part::new(6.0, 10.0)]);
+        assert!((e.kept() - 8.0).abs() < 1e-9);
+        assert!(e.changed() && e.retimed());
+        assert_eq!((e.rate_at(1.0), e.rate_at(2.0), e.rate_at(5.9), e.rate_at(6.0)), (1.0, 2.0, 2.0, 1.0));
+        assert_eq!(e.next_speed(0.0), Some(2.0));
+        assert_eq!(e.next_speed(2.0), Some(6.0));
+        assert_eq!(e.next_speed(6.0), None);
+    }
+
+    #[test]
+    fn a_speed_set_over_another_takes_its_place_there() {
+        let mut e = Edit::new(10.0);
+        e.set_speed(2.0, 8.0, 2.0);
+        assert!(e.set_speed(4.0, 5.0, 4.0));
+        assert_eq!(e.speeds.iter().map(|s| (s.start, s.end, s.rate)).collect::<Vec<_>>(), vec![(2.0, 4.0, 2.0), (4.0, 5.0, 4.0), (5.0, 8.0, 2.0)]);
+        assert_eq!(e.rate_of(4.0, 5.0), Some(4.0));
+        assert_eq!(e.rate_of(3.0, 5.0), None, "two speeds");
+        assert!(e.set_speed(4.0, 5.0, 2.0), "the same speed as either side joins them");
+        assert_eq!(e.speeds, vec![Part { start: 2.0, end: 8.0, rate: 2.0 }]);
+        assert!(!e.set_speed(3.0, 4.0, 2.0), "already at that speed");
+        assert!(e.set_speed(0.0, 10.0, 1.0), "as recorded");
+        assert!(e.speeds.is_empty() && !e.changed());
+        assert_eq!(e.rate_of(0.0, 10.0), Some(1.0));
+    }
+
+    #[test]
+    fn a_speed_is_given_only_between_the_ends_and_not_too_short_a_part() {
+        let mut e = Edit::new(10.0);
+        e.set_start(1.0);
+        e.set_end(9.0);
+        assert!(!e.set_speed(4.0, 4.05, 2.0));
+        assert!(!e.set_speed(4.0, 4.0, f64::NAN));
+        assert!(e.set_speed(0.0, 3.0, 100.0));
+        assert_eq!(e.speeds, vec![Part { start: 1.0, end: 3.0, rate: Part::FASTEST }]);
+    }
+
+    #[test]
+    fn a_cut_in_a_part_at_another_speed_is_left_out_of_it() {
+        let mut e = Edit::new(10.0);
+        e.set_speed(2.0, 8.0, 4.0);
+        e.cut(4.0, 6.0);
+        assert_eq!(e.pieces(), vec![Part::new(0.0, 2.0), Part { start: 2.0, end: 4.0, rate: 4.0 }, Part { start: 6.0, end: 8.0, rate: 4.0 }, Part::new(8.0, 10.0)]);
+        assert!((e.kept() - 5.0).abs() < 1e-9);
+        e.set_start(3.0);
+        e.set_end(7.0);
+        assert_eq!(e.speeds_shown().collect::<Vec<_>>(), vec![Part { start: 3.0, end: 7.0, rate: 4.0 }]);
+    }
+
+    #[test]
+    fn the_wave_of_a_faster_part_has_fewer_bars_and_a_slower_one_more() {
+        let mut e = Edit::new(10.0);
+        let wave: Vec<u8> = (0..100).collect();
+        e.set_speed(0.0, 4.0, 2.0);
+        e.set_speed(8.0, 10.0, 0.5);
+        let w = e.wave(&wave);
+        assert_eq!(w.len(), 20 + 40 + 40);
+        assert_eq!((w[0], w[19], w[20]), (1, 39, 40), "each bar the louder of two");
+        assert_eq!((w[60], w[61], w[99]), (80, 80, 99), "each bar twice");
+    }
+
+    #[test]
+    fn a_speed_is_a_step_undo_goes_back_on() {
+        let mut t = Trim::new("a", 10.0);
+        assert!(t.step(|e| e.set_speed(1.0, 3.0, 2.0)));
+        assert!(!t.step(|e| e.set_speed(1.0, 3.0, 2.0)));
+        assert!(t.undo());
+        assert!(t.edit.speeds.is_empty());
     }
 
     #[test]

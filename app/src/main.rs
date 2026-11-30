@@ -455,15 +455,18 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // A take whose file is away has nothing to play: Space presses its page's first button, which
     // finds its file, or lets Medio read it.
     let away = s.library.iter().any(|r| r.id == id && r.gone.is_some());
-    // Trimming: I and O put an end at the playhead, X marks a part to cut (a click, or Return at
-    // the playhead, at each end), ⌫ cuts the part chosen, Return saves it as a new take. The
-    // title's field, while it edits, keeps its keys.
+    // Trimming: I and O put an end at the playhead, X marks a part (a click, or Return at the
+    // playhead, at each end), ⌫ cuts the part chosen, [ and ] play it slower and faster (the
+    // whole take, with none chosen), Return saves it as a new take. The title's field, while it
+    // edits, keeps its keys.
     if let Some(marking) = s.trimming(&id).filter(|_| s.renaming.is_none()).map(|t| t.marking.is_some()) {
         let plain = !ev.mods.cmd && !ev.mods.ctrl;
         match &ev.key {
             Key::Text(t) if plain && t.eq_ignore_ascii_case("i") => s.trim_end_here(true),
             Key::Text(t) if plain && t.eq_ignore_ascii_case("o") => s.trim_end_here(false),
             Key::Text(t) if plain && t.eq_ignore_ascii_case("x") => s.trim_toggle_marking(),
+            Key::Text(t) if plain && t == "[" => return s.trim_speed_step(-1),
+            Key::Text(t) if plain && t == "]" => return s.trim_speed_step(1),
             Key::Backspace | Key::Delete if !ev.mods.cmd => return s.trim_cut(),
             Key::Enter if !ev.mods.cmd && marking && matches!(tx.focused(), None | Some("detail-wave")) => {
                 s.trim_mark_here();
@@ -564,6 +567,7 @@ fn main() {
             ("screen-recording", demo::scene_screen_recording),
             ("quality-screen", demo::scene_quality_screen),
             ("screen-area", demo::scene_screen_area),
+            ("screen-area-shot", demo::scene_screen_area_shot),
             ("quality-area", demo::scene_quality_area),
             ("video-detail", demo::scene_video_detail),
             ("library-recording", demo::scene_library_recording),
@@ -578,6 +582,7 @@ fn main() {
             ("trim", demo::scene_trim),
             ("trim-tall", demo::scene_trim_tall),
             ("trim-marking", demo::scene_trim_marking),
+            ("trim-speed", demo::scene_trim_speed),
             ("video-tall", demo::scene_video_tall),
             ("trim-audio", demo::scene_trim_audio),
             ("trim-saving", demo::scene_trim_saving),

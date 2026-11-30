@@ -13,7 +13,7 @@ use rune_kit::shell::{PaneMotion, SidebarToggle, SplitView, Toolbar};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 
 pub use detail::{NUDGE, SKIP};
-pub use record::{audio_label, chips_least};
+pub use record::{area_drawn, audio_label, chips_least};
 pub use library::{both_folders, open_dir};
 pub use icons::*;
 

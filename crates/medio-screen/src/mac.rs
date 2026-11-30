@@ -45,7 +45,7 @@ use objc2_core_video::{
 };
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSMutableDictionary, NSNumber, NSObject, NSString, NSURL};
 use objc2_screen_capture_kit::{
-    SCCaptureResolutionType, SCContentFilter, SCFrameStatus, SCRunningApplication, SCShareableContent, SCStream,
+    SCCaptureResolutionType, SCContentFilter, SCFrameStatus, SCRunningApplication, SCScreenshotManager, SCShareableContent, SCStream,
     SCStreamConfiguration, SCStreamDelegate, SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType, SCWindow,
 };
 
@@ -59,7 +59,7 @@ const FINISH_TIMEOUT: Duration = Duration::from_secs(60);
 /// late by a little, and the clock shouldn't lead the picture it has while they flow.
 const HOLD_SLACK: f64 = 0.25;
 
-fn key(value: Option<&'static NSString>, name: &'static str) -> Result<&'static NSString> {
+pub(crate) fn key(value: Option<&'static NSString>, name: &'static str) -> Result<&'static NSString> {
     value.ok_or(Error::new("Setting up the encoder", format!("{name} is unavailable")))
 }
 
@@ -70,11 +70,11 @@ fn describe(error: *mut NSError) -> String {
     }
 }
 
-fn number(value: f64) -> Retained<NSNumber> {
+pub(crate) fn number(value: f64) -> Retained<NSNumber> {
     NSNumber::numberWithDouble(value)
 }
 
-fn integer(value: i64) -> Retained<NSNumber> {
+pub(crate) fn integer(value: i64) -> Retained<NSNumber> {
     NSNumber::numberWithLongLong(value)
 }
 
@@ -329,6 +329,48 @@ fn filter(content: &SCShareableContent, target: &Target) -> Result<Filtered> {
     Ok((filter, gone, windows))
 }
 
+/// A picture of display `id` as it looks now, at most `widest` pixels wide, Medio's own windows
+/// left out as a recording leaves them out. It asks ScreenCaptureKit, so call it only once
+/// [`permission`] is granted: before that, macOS would prompt.
+pub fn snapshot(id: u32, widest: u32) -> Result<Frame> {
+    const ACTION: &str = "Taking a picture of the screen";
+    let display = displays().into_iter().find(|d| d.id == id).ok_or(Error::new(ACTION, "the display is no longer connected"))?;
+    let [_, _, points_w, points_h] = display.frame;
+    if points_w <= 0.0 || points_h <= 0.0 {
+        return Err(Error::new(ACTION, "the display has no size"));
+    }
+    let content = shareable_content()?;
+    let (filter, _, _) = filter(&content, &Target::Display(id))?;
+    // The display's own shape, so the area's fractions land on the picture where they land on it.
+    let width = widest.min(display.width).max(2);
+    let height = ((width as f64 * points_h / points_w).round() as u32).max(2);
+    let config = unsafe {
+        let config = SCStreamConfiguration::new();
+        config.setWidth(width as usize);
+        config.setHeight(height as usize);
+        config.setScalesToFit(true);
+        config.setCaptureResolution(SCCaptureResolutionType::Nominal);
+        config.setColorSpaceName(kCGColorSpaceSRGB);
+        config.setPixelFormat(kCVPixelFormatType_32BGRA);
+        // The pointer is over Medio's window, drawing the area: the picture shows what's under it.
+        config.setShowsCursor(false);
+        config
+    };
+    let (tx, rx) = channel::<std::result::Result<Frame, String>>();
+    let tx = Mutex::new(Some(tx));
+    let block = RcBlock::new(move |sample: *mut CMSampleBuffer, error: *mut NSError| {
+        let Some(tx) = tx.lock().ok().and_then(|mut t| t.take()) else { return };
+        let frame = unsafe { sample.as_ref() }.and_then(|s| unsafe { s.image_buffer() }).and_then(|b| small_frame(&b, width));
+        let _ = tx.send(frame.ok_or_else(|| describe(error)));
+    });
+    unsafe { SCScreenshotManager::captureSampleBufferWithFilter_configuration_completionHandler(&filter, &config, Some(&block)) };
+    match wait(rx, START_TIMEOUT, ACTION)? {
+        Ok(frame) => Ok(frame),
+        Err(message) if message.is_empty() => Err(Error::new(ACTION, "macOS gave no picture")),
+        Err(message) => Err(Error::new(ACTION, message)),
+    }
+}
+
 /// `crop` is the part of the display to record, in its points from its top-left corner.
 fn configuration(settings: &VideoSettings, width: u32, height: u32, fps: u32, crop: Option<[f64; 4]>) -> Retained<SCStreamConfiguration> {
     unsafe {
@@ -365,7 +407,7 @@ fn configuration(settings: &VideoSettings, width: u32, height: u32, fps: u32, cr
 // ---------------------------------------------------------------------------
 // Encoder
 
-fn video_settings(
+pub(crate) fn video_settings(
     settings: &VideoSettings,
     width: u32,
     height: u32,
@@ -664,7 +706,7 @@ impl Sink {
         slot.1 = now;
         drop(slot);
         let Some(buffer) = (unsafe { sample.image_buffer() }) else { return };
-        let frame = small_frame(&buffer);
+        let frame = small_frame(&buffer, PREVIEW_WIDTH);
         if let (Some(frame), Ok(mut slot)) = (frame, self.meters.preview.lock()) {
             slot.0 = Some(frame);
         }
@@ -1179,9 +1221,9 @@ impl Drop for Capture {
     }
 }
 
-/// Scales a BGRA or 4:2:0 video-range frame down to at most PREVIEW_WIDTH wide, averaging each
+/// Scales a BGRA or 4:2:0 video-range frame down to at most `widest` pixels wide, averaging each
 /// 2 × 2 sample so small text shimmers less.
-fn small_frame(buffer: &objc2_core_video::CVPixelBuffer) -> Option<Frame> {
+fn small_frame(buffer: &objc2_core_video::CVPixelBuffer, widest: u32) -> Option<Frame> {
     use objc2_core_video::{
         CVPixelBufferGetBaseAddress, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRow,
         CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeight, CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth,
@@ -1191,7 +1233,7 @@ fn small_frame(buffer: &objc2_core_video::CVPixelBuffer) -> Option<Frame> {
     if w < 2 || h < 2 {
         return None;
     }
-    let step = w.div_ceil(PREVIEW_WIDTH as usize).max(1);
+    let step = w.div_ceil(widest.max(1) as usize).max(1);
     let (ow, oh) = (w / step, h / step);
     if ow == 0 || oh == 0 {
         return None;

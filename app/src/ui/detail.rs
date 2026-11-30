@@ -1,11 +1,11 @@
 //! One take: its picture or waveform to scrub, transport, the file's facts and actions.
 
 use super::wave::Wave;
-use super::{EditingField, BACK, COPY, FORWARD, Look, MOVIE, PAUSE, PENCIL, PLAY, REMOVE, REVEAL, SCISSORS, TRASH};
+use super::{EditingField, BACK, COPY, FORWARD, Look, MOVIE, PAUSE, PENCIL, PLAY, REMOVE, REVEAL, SCISSORS, SPEED, TRASH};
 use crate::format;
 use crate::library::{Gone, Recording};
 use crate::state::{RenameAt, State};
-use rune::{Align, Cx, Drag, DragItem, El, Phase, ScrollSpec, col, el, icon, row, text};
+use rune::{Align, Cx, Drag, DragItem, El, Phase, PopupItem, PopupMenu, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, TextInput};
 use std::sync::Arc;
 
@@ -931,7 +931,8 @@ fn scrubber(r: &Recording, wave: El, h: f32, time: f64) -> El {
 
 /// Trimming, the scrubber is the trim bar, `w` × `h`: a yellow frame around what's kept, with a
 /// handle at each end to drag; what's left out at either end, and each part cut, dimmed under
-/// it. A drag across it chooses a part, which ⌫ cuts out; a click moves the playhead.
+/// it; each part at another speed tinted, with its speed. A drag across it chooses a part, which
+/// ⌫ cuts out or Speed plays faster or slower; a click moves the playhead.
 fn trim_bar(r: &Recording, l: &Look, t: &crate::trim::Trim, wave: El, [w, h]: [f32; 2], time: f64) -> El {
     let k = &l.k;
     let length = t.edit.length.max(0.001);
@@ -955,7 +956,7 @@ fn trim_bar(r: &Recording, l: &Look, t: &crate::trim::Trim, wave: El, [w, h]: [f
         .role("slider")
         .label("Trim")
         .a11y_value(format!(
-            "Keeps {} to {}, {} of {}{}; playhead at {}",
+            "Keeps {} to {}, {} of {}{}{}; playhead at {}",
             format::spoken(t.edit.start),
             format::spoken(t.edit.end),
             format::spoken(t.edit.kept()),
@@ -965,10 +966,15 @@ fn trim_bar(r: &Recording, l: &Look, t: &crate::trim::Trim, wave: El, [w, h]: [f
                 1 => ", 1 part cut".to_owned(),
                 n => format!(", {n} parts cut"),
             },
+            match t.edit.speeds_shown().count() {
+                0 => String::new(),
+                1 => ", 1 part at another speed".to_owned(),
+                n => format!(", {n} parts at other speeds"),
+            },
             format::spoken(time),
         ))
         .range_value(time, 0.0, r.seconds.max(0.001))
-        .help("Drag the yellow ends, or press I and O at the playhead. To cut a part out, drag across it, or press X and click where it starts and where it ends (or press Return at the playhead for each), then press ⌫.")
+        .help("Drag the yellow ends, or press I and O at the playhead. To choose a part, drag across it, or press X and click where it starts and where it ends (or press Return at the playhead for each). Then press ⌫ to cut it out, or choose a speed for it.")
         .child(wave)
         .child(band(0.0, sx))
         .child(band(ex, w - ex));
@@ -985,6 +991,24 @@ fn trim_bar(r: &Recording, l: &Look, t: &crate::trim::Trim, wave: El, [w, h]: [f
                 .on_hover_change(move |s: &mut State, inside, _| if !inside { s.trim_over(&left_id, None) });
         }
     }
+    // Each part at another speed: tinted, an edge along its top, its speed in it where there's
+    // room. Under the cuts, which dim what of it is cut.
+    let tint = k.c.info.icon;
+    for p in t.edit.speeds_shown() {
+        let (ax, bx) = (px(p.start), px(p.end));
+        let pw = (bx - ax).max(2.0);
+        let said = speed_label(p.rate);
+        bar = bar.child(
+            el().pin(Some(ax), Some(0.0), None, None)
+                .size(pw, h)
+                .fill(tint.alpha(0.16))
+                .inert()
+                .child(el().pin(Some(0.0), Some(0.0), Some(0.0), None).h(2.0).fill(tint.alpha(0.9)))
+                .children((pw >= 30.0).then(|| {
+                    text(said).font(l.tnum(10.0, 600.0)).color(k.c.info.fg).px(4.0).py(0.5).radius(3.0).fill(k.c.info.bg).pin(Some(4.0), Some(5.0), None, None)
+                })),
+        );
+    }
     // Each part cut: dimmed, its edges marked, the scissors in it where there's room.
     for (a, b) in t.edit.cuts_shown() {
         let (ax, bx) = (px(a), px(b));
@@ -999,7 +1023,7 @@ fn trim_bar(r: &Recording, l: &Look, t: &crate::trim::Trim, wave: El, [w, h]: [f
                 .children((cw >= 18.0).then(|| row().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(icon(&SCISSORS, 12.0).color(k.c.text_muted)))),
         );
     }
-    // The part chosen, to cut.
+    // The part chosen, to cut or give a speed.
     if let Some((a, b)) = t.chosen {
         let (ax, bx) = (px(a), px(b));
         bar = bar.child(el().pin(Some(ax), Some(0.0), None, None).size((bx - ax).max(1.0), h).fill(yellow.alpha(0.22)).border(1.0, yellow.alpha(0.85)).radius(3.0).inert());
@@ -1053,8 +1077,13 @@ fn trim_bar(r: &Recording, l: &Look, t: &crate::trim::Trim, wave: El, [w, h]: [f
     bar.child(handle(true)).child(handle(false))
 }
 
-/// Trimming, under the transport: Cut for the part chosen, what to do, and Cancel, Replace and
-/// Save as New Take, the default, as Return presses it. Saving, how far it is.
+/// "2×", "0.5×": a speed as the bar and its menu say it.
+pub fn speed_label(rate: f64) -> String {
+    if rate.fract() == 0.0 { format!("{}×", rate as i64) } else { format!("{rate}×") }
+}
+
+/// Trimming, under the transport: Cut and Speed for the part chosen, what to do, and Cancel,
+/// Replace and Save as New Take, the default, as Return presses it. Saving, how far it is.
 fn trim_actions(l: &Look, t: &crate::trim::Trim) -> El {
     let k = &l.k;
     let changed = t.edit.changed();
@@ -1064,7 +1093,7 @@ fn trim_actions(l: &Look, t: &crate::trim::Trim) -> El {
         (None, _) if t.marking.is_some() => {
             let said = match t.marking {
                 Some(Some(a)) => format!("From {} · click where it ends", format::clock(a)),
-                _ => "Click where the part to cut starts".to_owned(),
+                _ => "Click where the part starts".to_owned(),
             };
             row().min_w(0.0).shrink().role("status").child(text(said).font(l.tnum(12.0, 500.0)).color(k.c.text_base).truncate())
         }
@@ -1083,8 +1112,18 @@ fn trim_actions(l: &Look, t: &crate::trim::Trim) -> El {
                     .truncate()
                     .a11y_hidden(),
             ),
-        (None, Some((a, b))) => row().min_w(0.0).shrink().child(text(format!("{} chosen · ⌫ cuts it", format::clock(b - a))).font(l.tnum(12.0, 500.0)).color(k.c.text_muted).truncate()),
-        (None, None) => row().min_w(0.0).shrink().child(text("Drag an end, or press X to mark a part to cut").font(k.ty.small).color(k.c.text_faint).truncate()),
+        (None, Some((a, b))) => {
+            let said = match t.edit.rate_of(a, b).filter(|&r| r != 1.0) {
+                Some(r) => format!("{} chosen · plays at {}", format::clock(b - a), speed_label(r)),
+                None => format!("{} chosen · ⌫ cuts it", format::clock(b - a)),
+            };
+            row().min_w(0.0).shrink().child(text(said).font(l.tnum(12.0, 500.0)).color(k.c.text_muted).truncate())
+        }
+        // At another speed somewhere, it says how long the take will play.
+        (None, None) if t.edit.retimed() => {
+            row().min_w(0.0).shrink().child(text(format!("Plays in {}", format::clock(t.edit.kept()))).font(l.tnum(12.0, 500.0)).color(k.c.text_muted).truncate())
+        }
+        (None, None) => row().min_w(0.0).shrink().child(text("Drag an end, or press X to mark a part").font(k.ty.small).color(k.c.text_faint).truncate()),
     };
     let busy = saving.is_some();
     row()
@@ -1112,6 +1151,7 @@ fn trim_actions(l: &Look, t: &crate::trim::Trim) -> El {
                 .press_on_return()
                 .key("trim-cut")
         })
+        .child(speed_button(l, t))
         .child(status.grow(1.0))
         .child(button("Cancel", ButtonVariant::Ghost, "Leave it as it was (Esc)").disabled(busy).on_press_tx(|s: &mut State, tx| s.cancel_trim(tx)).build(k).press_on_return().key("trim-cancel"))
         .child(
@@ -1130,6 +1170,42 @@ fn trim_actions(l: &Look, t: &crate::trim::Trim) -> El {
                 .press_on_return()
                 .key("trim-save"),
         )
+}
+
+/// Speed, beside Cut: a menu of speeds for the part chosen, or for the whole take where none is,
+/// the one it plays at now checked. Its label says that speed, where it isn't as recorded.
+fn speed_button(l: &Look, t: &crate::trim::Trim) -> El {
+    let k = &l.k;
+    let (a, b) = t.chosen.unwrap_or((t.edit.start, t.edit.end));
+    let now = t.edit.rate_of(a, b);
+    let menu = PopupMenu::new().items(crate::trim::SPEEDS.iter().map(|&r| {
+        let said = if r == 1.0 { "1× (as recorded)".to_owned() } else { speed_label(r) };
+        PopupItem::new(r.to_string(), said).checked(now == Some(r))
+    }));
+    let label = match now {
+        Some(r) if r != 1.0 => speed_label(r),
+        _ => "Speed".to_owned(),
+    };
+    let help = match t.chosen {
+        Some(_) => "Play the part chosen faster or slower ([ and ])",
+        None => "Play the whole take faster or slower, or choose a part of it first ([ and ])",
+    };
+    Button::new(label)
+        .variant(ButtonVariant::Neutral)
+        .control_size(ControlSize::Regular)
+        .help(help.to_owned())
+        .icon(&SPEED)
+        .disabled(t.saving.is_some() || t.marking.is_some())
+        .on_press_tx(move |_: &mut State, tx| {
+            tx.popup_menu(menu.clone(), "trim-speed", |s: &mut State, picked, _| {
+                if let Some(rate) = picked.and_then(|p| p.parse::<f64>().ok()) {
+                    s.trim_speed(rate);
+                }
+            });
+        })
+        .build(k)
+        .press_on_return()
+        .key("trim-speed")
 }
 
 /// Move Again, in the staged note: the take moved out to the folder it was saved to. Return

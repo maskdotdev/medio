@@ -20,7 +20,50 @@ mod mac;
 #[cfg(target_os = "macos")]
 pub use cut::cut;
 #[cfg(target_os = "macos")]
-pub use mac::{Capture, Levels, click_rings, displays, permission, playable, request_permission, windowed_apps};
+pub use mac::{Capture, Levels, click_rings, displays, permission, playable, request_permission, snapshot, windowed_apps};
+
+/// A part of a take to keep when it's cut, and how fast it plays.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Part {
+    /// Where it starts and ends in the take, in seconds.
+    pub start: f64,
+    pub end: f64,
+    /// How fast it plays: 1 as it was recorded, 2 in half the time, 0.5 in twice the time.
+    pub rate: f64,
+}
+
+impl Part {
+    /// The slowest and fastest a part plays.
+    pub const SLOWEST: f64 = 0.25;
+    pub const FASTEST: f64 = 16.0;
+
+    /// The part from `start` to `end`, at the speed it was recorded.
+    pub fn new(start: f64, end: f64) -> Part {
+        Part { start, end, rate: 1.0 }
+    }
+
+    /// How long it plays, at its speed.
+    pub fn length(&self) -> f64 {
+        (self.end - self.start) / self.rate
+    }
+
+    /// Whether it plays at another speed than it was recorded at: a take with such a part is
+    /// encoded again when it's cut, where one without is copied.
+    pub fn retimed(&self) -> bool {
+        (self.rate - 1.0).abs() > 1e-6
+    }
+}
+
+/// How a take's picture is encoded again when a part of it plays at another speed. Its codec and
+/// size are its file's; these are what its file doesn't say for certain.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Reencode {
+    /// The frame rate it was recorded at, where it's known: a screen's frames come unevenly, so
+    /// the file only suggests it.
+    pub fps: Option<u32>,
+    /// The quality to encode it at, as a recording is.
+    pub quality: Quality,
+}
 
 /// A display that can be recorded.
 #[derive(Debug, Clone, PartialEq)]

@@ -235,6 +235,9 @@ pub enum Msg {
     IndexFailed(Failure),
     /// A capture that started after its take was given up has stopped, and its file is gone.
     Discarded,
+    /// Screen › Area's picture of a display (`Engine::snapshot`): the display, and the picture,
+    /// or None where none could be taken.
+    Shot(u32, Option<medio_screen::Frame>),
     /// The Library's index reached disk, listing each take where this says: the last take's card
     /// stops saying it's being added. A newer write may still be on its way.
     Indexed(library::Listing),
@@ -443,6 +446,9 @@ pub struct Engine {
     /// a disk slow to answer holds up its own reads alone, and a take's on another disk is never
     /// queued behind one.
     room: std::collections::HashMap<PathBuf, Sender<Option<std::fs::File>>>,
+    /// Where Screen › Area's pictures of a display are asked for (`Engine::snapshot`): a thread
+    /// of their own, started with the first.
+    shots: Option<Sender<(u32, u32)>>,
     /// Scenes and `--demo`: nothing is written, so the index and the preferences on disk stay
     /// this Mac's own whatever a scripted take does.
     demo: bool,
@@ -467,6 +473,7 @@ impl Engine {
             asking: Arc::default(),
             handoffs: Arc::new(std::sync::Mutex::new(Vec::new())),
             room: std::collections::HashMap::new(),
+            shots: None,
             removed: Vec::new(),
             loaded: false,
             held: false,
@@ -935,11 +942,12 @@ impl Engine {
         });
     }
 
-    /// Trim: the parts of `from` that `keep` names, copied into a new take beside it, `draft`
-    /// (`medio_screen::cut`, which encodes nothing again). Written in a stage of its own and
-    /// moved out to its name as a recording is: never over another file, and tagged with its
-    /// entry. How far the copy is goes to the page as it goes; `replace` comes back with the take.
-    pub fn trim(&self, from: Recording, draft: Recording, keep: Vec<(f64, f64)>, replace: bool) {
+    /// Trim: the parts of `from` that `keep` names, each at its speed, into a new take beside
+    /// it, `draft` (`medio_screen::cut`: copied as they are where every part keeps its speed,
+    /// encoded again as `how` says where one doesn't). Written in a stage of its own and moved out
+    /// to its name as a recording is: never over another file, and tagged with its entry. How far
+    /// it is goes to the page as it goes; `replace` comes back with the take.
+    pub fn trim(&self, from: Recording, draft: Recording, keep: Vec<medio_screen::Part>, how: medio_screen::Reencode, replace: bool) {
         let (post, handoffs) = (self.post(), self.handoffs.clone());
         spawn("medio-trim", move || {
             let id = from.id.clone();
@@ -956,11 +964,16 @@ impl Engine {
                     post.send(Msg::Trimming(id.clone(), p));
                 }
             };
-            let seconds = match medio_screen::cut(&from.path, &staged, &keep, tell) {
+            let seconds = match medio_screen::cut(&from.path, &staged, &keep, how, tell) {
                 Ok(seconds) => seconds,
                 Err(e) => {
                     stage.discard(&staged);
-                    return post.send(failed(Failure { words: "Medio couldn’t copy the parts kept into a new file. Check that the disk has room, then try again.".into(), system: Some(e.to_string()) }));
+                    let words = if keep.iter().any(medio_screen::Part::retimed) {
+                        "Medio couldn’t make a new file with the parts kept at their speeds. Check that the disk has room, then try again."
+                    } else {
+                        "Medio couldn’t copy the parts kept into a new file. Check that the disk has room, then try again."
+                    };
+                    return post.send(failed(Failure { words: words.into(), system: Some(e.to_string()) }));
                 }
             };
             let mut output = match stage.hold(&staged) {
@@ -1115,6 +1128,29 @@ impl Engine {
             tx
         });
         let _ = room.send(file);
+    }
+
+    /// Takes a picture of display `id`, at most `widest` pixels wide, off the UI thread, and says
+    /// what it took (`Msg::Shot`). Asks made while one is being taken come to one, the newest:
+    /// a slow picture never leaves a queue behind it. Scenes take none.
+    pub fn snapshot(&mut self, id: u32, widest: u32) {
+        if self.demo {
+            return;
+        }
+        let post = self.post();
+        let shots = self.shots.get_or_insert_with(|| {
+            let (tx, rx) = channel::<(u32, u32)>();
+            spawn("medio-shot", move || {
+                while let Ok(mut ask) = rx.recv() {
+                    while let Ok(newer) = rx.try_recv() {
+                        ask = newer;
+                    }
+                    post.send(Msg::Shot(ask.0, medio_screen::snapshot(ask.0, ask.1).ok()));
+                }
+            });
+            tx
+        });
+        let _ = shots.send((id, widest));
     }
 
     /// Keeps `handoff` (a take Medio's quit finished, moved out carrying no tag) until a write of

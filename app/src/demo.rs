@@ -316,6 +316,19 @@ pub fn scene_trim_marking(s: &mut State) {
     });
 }
 
+/// A trim with a part sped up, and the part after it chosen and slowed down: tinted, each with
+/// its speed, the Speed button saying the chosen part's.
+pub fn scene_trim_speed(s: &mut State) {
+    trimming(s, "demo-8", 100.0, |t| {
+        t.edit.set_start(12.0);
+        t.edit.set_end(181.5);
+        t.edit.cut(58.0, 84.0);
+        t.edit.set_speed(30.0, 58.0, 4.0);
+        t.edit.set_speed(120.0, 150.0, 0.5);
+        t.chosen = Some((120.0, 150.0));
+    });
+}
+
 /// A tall recording, of a window narrower than it's high, being trimmed: where the window is
 /// wide, its facts go beside the player and the picture takes the height they'd take under it.
 pub fn scene_trim_tall(s: &mut State) {
@@ -1099,6 +1112,15 @@ pub fn scene_screen_area(s: &mut State) {
     scene_screen(s);
     s.area = true;
     s.prefs.areas.insert(1, medio_screen::Area { x: 1_150, y: 1_400, w: 5_400, h: 5_800 });
+}
+
+/// Screen › Area with its picture of the display taken: the editor draws on the display as it is.
+pub fn scene_screen_area_shot(s: &mut State) {
+    scene_screen_area(s);
+    let Some(d) = s.display().cloned() else { return };
+    let (w, h) = (1200, (1200.0 * d.frame[3] / d.frame[2]).round() as u32);
+    s.area_shot.set(w, h, desktop(w, h));
+    s.area_shot_of = Some((d.id, w, h));
 }
 
 /// Screen › Area's popover: the sizes are the area's.

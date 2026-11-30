@@ -1,23 +1,47 @@
-//! Cuts a movie or sound file down to the parts of it to keep, without encoding anything again:
-//! AVFoundation copies the samples those parts are made of into a new file, in order. A part
-//! that begins between two keyframes takes the samples back to the keyframe before it, with an
-//! edit list that starts it where it was cut, so it plays from there and nothing kept is lost.
+//! Cuts a movie or sound file down to the parts of it to keep, and plays any of them faster or
+//! slower.
+//!
+//! A take whose parts all keep their speed is copied, nothing encoded again: AVFoundation copies
+//! the samples those parts are made of into a new file, in order. A part that begins between two
+//! keyframes takes the samples back to the keyframe before it, with an edit list that starts it
+//! where it was cut, so it plays from there and nothing kept is lost.
+//!
+//! A part at another speed can't be copied, so a take with one is read and encoded again, whole:
+//! the picture in the codec, size and frame rate it has, the sound in its own format (AAC,
+//! Apple Lossless or PCM), and at its own pitch at any speed.
 
 use std::path::Path;
+use std::ptr::NonNull;
 use std::sync::Mutex;
-use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::AllocAnyThread;
 use objc2_av_foundation::{
-    AVAsset, AVAssetExportPresetPassthrough, AVAssetExportSession, AVAssetExportSessionStatus, AVFileType,
-    AVFileTypeMPEG4, AVFileTypeQuickTimeMovie, AVFileTypeWAVE, AVMutableComposition, AVURLAsset,
+    AVAsset, AVAssetExportPresetPassthrough, AVAssetExportSession, AVAssetExportSessionStatus, AVAssetReader,
+    AVAssetReaderAudioMixOutput, AVAssetReaderOutput, AVAssetReaderStatus, AVAssetReaderVideoCompositionOutput,
+    AVAssetTrack, AVAssetWriter, AVAssetWriterInput, AVAssetWriterStatus, AVAudioTimePitchAlgorithmSpectral,
+    AVFileType, AVFileTypeMPEG4, AVFileTypeQuickTimeMovie, AVFileTypeWAVE, AVMediaTypeAudio, AVMediaTypeVideo,
+    AVMutableComposition, AVMutableVideoComposition, AVURLAsset, AVVideoColorPrimaries_ITU_R_709_2,
+    AVVideoTransferFunction_ITU_R_709_2, AVVideoYCbCrMatrix_ITU_R_709_2,
 };
-use objc2_core_media::{CMTime, CMTimeRange};
-use objc2_foundation::NSURL;
+use objc2_core_audio_types::{
+    AudioStreamBasicDescription, kAudioFormatAppleLossless, kAudioFormatFlagIsFloat, kAudioFormatLinearPCM,
+    kAudioFormatMPEG4AAC,
+};
+use objc2_core_foundation::{CFRetained, CFString};
+use objc2_core_media::{
+    CMAudioFormatDescriptionGetStreamBasicDescription, CMFormatDescription, CMTime, CMTimeRange,
+    kCMPersistentTrackID_Invalid,
+};
+use objc2_core_video::{kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange};
+use objc2_foundation::{NSArray, NSDictionary, NSError, NSMutableDictionary, NSNumber, NSString, NSURL};
 
-use crate::{Error, Result};
+use crate::mac::{integer, key, number, video_settings};
+use crate::{Codec, Error, Part, Reencode, Result, VideoSettings};
 
 const ACTION: &str = "Cutting the take";
 
@@ -25,19 +49,26 @@ const ACTION: &str = "Cutting the take";
 /// at 44.1, 48 and 96 kHz: a cut made at a frame or a sample is made there exactly.
 const TICKS: i32 = 14_112_000;
 
-/// How long a copy may go without moving on before it's given up: the copy moves on all the
-/// time, a whole take in seconds.
+/// How long a copy or an encode may go without moving on before it's given up: either moves on
+/// all the time.
 const STALLED: Duration = Duration::from_secs(60);
 
-/// Writes the parts of `from` that `keep` names (each a start and an end, in seconds, in order and
-/// apart) into a new file at `to`, one after the other, and says how long it plays. Its kind is
-/// read off `to`'s extension (`mov`, `mp4`, `m4a` or `wav`), and a file already at `to` is an
-/// error, never written over. `progress` hears how far it is, from 0 to 1, as it goes. Reads and
-/// writes whole files, so it's never called on the main thread.
+/// The frame rate a picture is encoded at when neither the take nor its file says.
+const FALLBACK_FPS: u32 = 60;
+
+/// Writes the `parts` of `from` (in order and apart) into a new file at `to`, one after the
+/// other, each at its speed, and says how long it plays. Its kind is read off `to`'s extension
+/// (`mov`, `mp4`, `m4a` or `wav`), and a file already at `to` is an error, never written over.
+/// A take with a part at another speed is encoded again, its picture as `how` says. `progress` hears how far it is, from 0 to 1, as it goes. Reads and writes whole
+/// files, so it's never called on the main thread.
 #[allow(deprecated)]
-pub fn cut(from: &Path, to: &Path, keep: &[(f64, f64)], mut progress: impl FnMut(f32)) -> Result<f64> {
+pub fn cut(from: &Path, to: &Path, parts: &[Part], how: Reencode, mut progress: impl FnMut(f32)) -> Result<f64> {
     let kind = file_type(to).ok_or(Error::new(ACTION, "Medio can’t save that kind of file"))?;
-    if keep.is_empty() || keep.iter().any(|&(a, b)| !(a.is_finite() && b.is_finite() && a >= 0.0 && b > a)) {
+    let usable = |p: &Part| {
+        p.start.is_finite() && p.end.is_finite() && p.start >= 0.0 && p.end > p.start
+            && (Part::SLOWEST..=Part::FASTEST).contains(&p.rate)
+    };
+    if parts.is_empty() || !parts.iter().all(usable) {
         return Err(Error::new(ACTION, "there’s nothing to keep"));
     }
     if to.exists() {
@@ -48,28 +79,46 @@ pub fn cut(from: &Path, to: &Path, keep: &[(f64, f64)], mut progress: impl FnMut
     let asset: Retained<AVAsset> = Retained::into_super(unsafe { AVURLAsset::URLAssetWithURL_options(&source, None) });
     let composition = unsafe { AVMutableComposition::composition() };
     let mut at = 0i64;
-    for &(start, end) in keep {
-        let (start, end) = (ticks(start), ticks(end));
+    for part in parts {
+        let (start, end) = (ticks(part.start), ticks(part.end));
         let range = CMTimeRange { start: time(start), duration: time(end - start) };
-        // SAFETY: an asset from a file URL, and a composition no export has started on.
+        // SAFETY: an asset from a file URL, and a composition nothing has started reading.
         unsafe { composition.insertTimeRange_ofAsset_atTime_error(range, &asset, time(at)) }
             .map_err(|e| Error::new(ACTION, e.localizedDescription().to_string()))?;
-        at += end - start;
+        let mut length = end - start;
+        if part.retimed() {
+            let scaled = ((length as f64) / part.rate).round().max(1.0) as i64;
+            // SAFETY: the range just inserted, in the composition's own time.
+            unsafe { composition.scaleTimeRange_toDuration(CMTimeRange { start: time(at), duration: time(length) }, time(scaled)) };
+            length = scaled;
+        }
+        at += length;
     }
+    let made = if parts.iter().any(Part::retimed) {
+        encode(&asset, &composition, &dest, kind, at, how, &mut progress)
+    } else {
+        copy(&composition, &dest, kind, &mut progress)
+    };
+    if let Err(e) = made {
+        // Nothing was at `to` before, so whatever is there now is this cut's, unfinished.
+        let _ = std::fs::remove_file(to);
+        return Err(e);
+    }
+    progress(1.0);
+    crate::playable(to).ok_or(Error::new(ACTION, "the new file doesn’t play"))
+}
+
+/// Copies the composition's samples into `dest` as they are.
+fn copy(composition: &AVMutableComposition, dest: &NSURL, kind: &AVFileType, progress: &mut impl FnMut(f32)) -> Result<()> {
     let preset = unsafe { AVAssetExportPresetPassthrough };
-    let session = unsafe { AVAssetExportSession::exportSessionWithAsset_presetName(&composition, preset) }
+    let session = unsafe { AVAssetExportSession::exportSessionWithAsset_presetName(composition, preset) }
         .ok_or(Error::new(ACTION, "macOS can’t copy this file’s kind of picture or sound"))?;
     unsafe {
-        session.setOutputURL(Some(&dest));
+        session.setOutputURL(Some(dest));
         session.setOutputFileType(Some(kind));
     }
     let (tx, rx) = channel::<()>();
-    let tx = Mutex::new(Some(tx));
-    let block = RcBlock::new(move || {
-        if let Some(tx) = tx.lock().ok().and_then(|mut t| t.take()) {
-            let _ = tx.send(());
-        }
-    });
+    let block = once(tx);
     unsafe { session.exportAsynchronouslyWithCompletionHandler(&block) };
     let (mut last, mut moved) = (-1.0f32, Instant::now());
     loop {
@@ -83,22 +132,344 @@ pub fn cut(from: &Path, to: &Path, keep: &[(f64, f64)], mut progress: impl FnMut
                 } else if moved.elapsed() > STALLED {
                     unsafe { session.cancelExport() };
                     let _ = rx.recv_timeout(Duration::from_secs(5));
-                    let _ = std::fs::remove_file(to);
                     return Err(Error::new(ACTION, "macOS stopped copying it"));
                 }
             }
         }
     }
     match unsafe { session.status() } {
-        AVAssetExportSessionStatus::Completed => {}
-        _ => {
-            let message = unsafe { session.error() }.map(|e| e.localizedDescription().to_string()).unwrap_or_else(|| "macOS couldn’t copy it".into());
-            let _ = std::fs::remove_file(to);
-            return Err(Error::new(ACTION, message));
+        AVAssetExportSessionStatus::Completed => Ok(()),
+        _ => Err(Error::new(ACTION, said(unsafe { session.error() }).unwrap_or_else(|| "macOS couldn’t copy it".into()))),
+    }
+}
+
+/// One kind of media being read from the composition and written to the new file.
+struct Lane {
+    output: Retained<AVAssetReaderOutput>,
+    input: Retained<AVAssetWriterInput>,
+    /// How far into the new file it has written, in seconds.
+    reached: f64,
+    done: bool,
+}
+
+/// Reads the composition, its parts at their speeds, and encodes it into `dest` the way
+/// `source` is encoded. `ticks` is how long the composition plays.
+#[allow(deprecated)]
+fn encode(
+    source: &AVAsset,
+    composition: &AVMutableComposition,
+    dest: &NSURL,
+    kind: &AVFileType,
+    ticks: i64,
+    how: Reencode,
+    progress: &mut impl FnMut(f32),
+) -> Result<()> {
+    let reader = unsafe { AVAssetReader::assetReaderWithAsset_error(composition) }
+        .map_err(|e| Error::new(ACTION, e.localizedDescription().to_string()))?;
+    let writer = unsafe { AVAssetWriter::initWithURL_fileType_error(AVAssetWriter::alloc(), dest, kind) }
+        .map_err(|e| Error::new(ACTION, e.localizedDescription().to_string()))?;
+    let mut lanes = Vec::new();
+
+    let video_type = key(unsafe { AVMediaTypeVideo }, "video")?;
+    let pictures = tracks(&*unsafe { composition.tracksWithMediaType(video_type) });
+    if let (Some(track), false) = (unsafe { source.tracksWithMediaType(video_type) }.firstObject(), pictures.is_empty()) {
+        let size = unsafe { track.naturalSize() };
+        let (width, height) = (size.width.round().max(2.0) as u32, size.height.round().max(2.0) as u32);
+        let fps = how.fps.filter(|&f| (1..=240).contains(&f)).unwrap_or_else(|| frame_rate(&track));
+        let codec = codec(&track);
+        // Frames when the take has them, but never more than fps a second, whatever the parts'
+        // speeds: a part played faster shows fewer of its frames.
+        let shape = unsafe { AVMutableVideoComposition::videoCompositionWithPropertiesOfAsset(composition) };
+        unsafe {
+            shape.setFrameDuration(CMTime::new(1, fps as i32));
+            shape.setSourceTrackIDForFrameTiming(kCMPersistentTrackID_Invalid);
+            shape.setRenderSize(size);
+            shape.setColorPrimaries(AVVideoColorPrimaries_ITU_R_709_2);
+            shape.setColorTransferFunction(AVVideoTransferFunction_ITU_R_709_2);
+            shape.setColorYCbCrMatrix(AVVideoYCbCrMatrix_ITU_R_709_2);
+        }
+        // The pixels the recorder hands its encoder for that codec.
+        let pixels = if codec.is_prores() { kCVPixelFormatType_32BGRA } else { kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange };
+        let format = NSMutableDictionary::<NSString, AnyObject>::new();
+        // SAFETY: a CFString is an NSString (toll-free bridged).
+        let format_key = unsafe { &*(kCVPixelBufferPixelFormatTypeKey as *const CFString as *const NSString) };
+        format.insert(format_key, &*integer(pixels as i64));
+        let output = unsafe {
+            AVAssetReaderVideoCompositionOutput::assetReaderVideoCompositionOutputWithVideoTracks_videoSettings(&pictures, Some(&format))
+        };
+        unsafe {
+            output.setVideoComposition(Some(&shape));
+            output.setAlwaysCopiesSampleData(false);
+        }
+        let settings = VideoSettings { codec, fps, quality: how.quality, ..VideoSettings::default() };
+        let out = video_settings(&settings, width, height, fps)?;
+        if !unsafe { writer.canApplyOutputSettings_forMediaType(Some(&out), video_type) } {
+            return Err(Error::new(ACTION, format!("this Mac can’t encode {} at {width}×{height}", codec.label())));
+        }
+        let input = unsafe { AVAssetWriterInput::initWithMediaType_outputSettings(AVAssetWriterInput::alloc(), video_type, Some(&out)) };
+        lanes.push(lane(&reader, &writer, Retained::into_super(output), input, "picture")?);
+    }
+
+    let audio_type = key(unsafe { AVMediaTypeAudio }, "audio")?;
+    let sounds = tracks(&*unsafe { composition.tracksWithMediaType(audio_type) });
+    if let (Some(track), false) = (unsafe { source.tracksWithMediaType(audio_type) }.firstObject(), sounds.is_empty()) {
+        let format = stream(&track).ok_or(Error::new(ACTION, "the sound’s format can’t be read"))?;
+        let rate = if format.mSampleRate.is_finite() && format.mSampleRate >= 8_000.0 { format.mSampleRate } else { 48_000.0 };
+        // Medio's takes are stereo or mono; anything wider is mixed down to stereo.
+        let channels = format.mChannelsPerFrame.clamp(1, 2) as i64;
+        let pcm = settings(|set| {
+            set("AVFormatIDKey", &integer(kAudioFormatLinearPCM as i64));
+            set("AVSampleRateKey", &number(rate));
+            set("AVNumberOfChannelsKey", &integer(channels));
+            set("AVLinearPCMBitDepthKey", &integer(32));
+            set("AVLinearPCMIsFloatKey", &NSNumber::numberWithBool(true));
+            set("AVLinearPCMIsBigEndianKey", &NSNumber::numberWithBool(false));
+            set("AVLinearPCMIsNonInterleaved", &NSNumber::numberWithBool(false));
+        });
+        let output = unsafe { AVAssetReaderAudioMixOutput::assetReaderAudioMixOutputWithAudioTracks_audioSettings(&sounds, Some(&pcm)) };
+        unsafe {
+            // Spectral keeps the pitch at every speed a part can have; it's the one meant for this.
+            output.setAudioTimePitchAlgorithm(key(AVAudioTimePitchAlgorithmSpectral, "Spectral")?);
+            output.setAlwaysCopiesSampleData(false);
+        }
+        let out = sound_settings(&format, rate, channels, unsafe { track.estimatedDataRate() });
+        if !unsafe { writer.canApplyOutputSettings_forMediaType(Some(&out), audio_type) } {
+            return Err(Error::new(ACTION, "the sound’s format can’t be written again"));
+        }
+        let input = unsafe { AVAssetWriterInput::initWithMediaType_outputSettings(AVAssetWriterInput::alloc(), audio_type, Some(&out)) };
+        lanes.push(lane(&reader, &writer, Retained::into_super(output), input, "sound")?);
+    }
+
+    if lanes.is_empty() {
+        return Err(Error::new(ACTION, "it has no picture or sound to keep"));
+    }
+    // Keeping the pitch at another speed rings on a little past the end: the file ends where the
+    // parts do.
+    let whole = CMTimeRange { start: time(0), duration: time(ticks) };
+    unsafe { reader.setTimeRange(whole) };
+    let length = ticks as f64 / TICKS as f64;
+    if !unsafe { reader.startReading() } {
+        return Err(Error::new(ACTION, said(unsafe { reader.error() }).unwrap_or_else(|| "macOS can’t read it".into())));
+    }
+    if !unsafe { writer.startWriting() } {
+        unsafe { reader.cancelReading() };
+        return Err(Error::new(ACTION, said(unsafe { writer.error() }).unwrap_or_else(|| "macOS can’t write it".into())));
+    }
+    unsafe { writer.startSessionAtSourceTime(time(0)) };
+
+    let stop = |why: &str| {
+        unsafe {
+            reader.cancelReading();
+            writer.cancelWriting();
+        }
+        let message = said(unsafe { writer.error() }).or_else(|| said(unsafe { reader.error() }));
+        Error::new(ACTION, message.unwrap_or_else(|| why.into()))
+    };
+    let (mut told, mut moved) = (-1.0f32, Instant::now());
+    while lanes.iter().any(|l| !l.done) {
+        let mut busy = false;
+        for lane in lanes.iter_mut().filter(|l| !l.done) {
+            // The writer says when it has enough of one kind and wants the other, to interleave.
+            while unsafe { lane.input.isReadyForMoreMediaData() } {
+                busy = true;
+                let Some(sample) = (unsafe { lane.output.copyNextSampleBuffer() }) else {
+                    if unsafe { reader.status() } == AVAssetReaderStatus::Failed {
+                        return Err(stop("macOS couldn’t read it"));
+                    }
+                    unsafe { lane.input.markAsFinished() };
+                    lane.done = true;
+                    break;
+                };
+                let (at, lasts) = unsafe { (sample.presentation_time_stamp(), sample.duration()) };
+                // Silence the pitch keeping rings on with past the end, in a file with no edit
+                // list to end it.
+                if seconds(at) >= length - 1e-4 {
+                    continue;
+                }
+                if !unsafe { lane.input.appendSampleBuffer(&sample) } {
+                    return Err(stop("macOS couldn’t encode it"));
+                }
+                let end = seconds(at) + seconds(lasts).max(0.0);
+                if end.is_finite() {
+                    lane.reached = lane.reached.max(end);
+                }
+            }
+        }
+        if unsafe { writer.status() } == AVAssetWriterStatus::Failed {
+            return Err(stop("macOS couldn’t write it"));
+        }
+        let now = lanes.iter().map(|l| if l.done { length } else { l.reached }).fold(f64::INFINITY, f64::min);
+        let now = (now / length.max(1e-3)).clamp(0.0, 1.0) as f32;
+        if now > told + 0.002 {
+            told = now;
+            progress(now);
+        }
+        if busy {
+            moved = Instant::now();
+        } else if moved.elapsed() > STALLED {
+            return Err(stop("macOS stopped encoding it"));
+        } else {
+            // Both kinds wait on the encoder: it frees room in a moment.
+            std::thread::sleep(Duration::from_millis(2));
         }
     }
-    progress(1.0);
-    crate::playable(to).ok_or(Error::new(ACTION, "the new file doesn’t play"))
+
+    unsafe { writer.endSessionAtSourceTime(time(ticks)) };
+    let (tx, rx) = channel::<()>();
+    let block = once(tx);
+    unsafe { writer.finishWritingWithCompletionHandler(&block) };
+    wait(&rx)?;
+    match unsafe { writer.status() } {
+        AVAssetWriterStatus::Completed => Ok(()),
+        _ => Err(Error::new(ACTION, said(unsafe { writer.error() }).unwrap_or_else(|| "macOS couldn’t finish the file".into()))),
+    }
+}
+
+/// Adds a reader output and a writer input that pass one kind of media between them.
+fn lane(
+    reader: &AVAssetReader,
+    writer: &AVAssetWriter,
+    output: Retained<AVAssetReaderOutput>,
+    input: Retained<AVAssetWriterInput>,
+    what: &str,
+) -> Result<Lane> {
+    unsafe { input.setExpectsMediaDataInRealTime(false) };
+    if !unsafe { reader.canAddOutput(&output) } {
+        return Err(Error::new(ACTION, format!("the {what} can’t be read")));
+    }
+    if !unsafe { writer.canAddInput(&input) } {
+        return Err(Error::new(ACTION, format!("the {what} can’t be written")));
+    }
+    unsafe {
+        reader.addOutput(&output);
+        writer.addInput(&input);
+    }
+    Ok(Lane { output, input, reached: 0.0, done: false })
+}
+
+/// The settings to write sound as `format` is written: AAC at about its bit rate, Apple Lossless
+/// at its depth, PCM at its depth, so lossless stays lossless.
+fn sound_settings(format: &AudioStreamBasicDescription, rate: f64, channels: i64, data_rate: f32) -> Retained<NSDictionary<NSString, AnyObject>> {
+    settings(|set| {
+        set("AVSampleRateKey", &number(rate));
+        set("AVNumberOfChannelsKey", &integer(channels));
+        match format.mFormatID {
+            f if f == kAudioFormatLinearPCM => {
+                let bits = match format.mBitsPerChannel {
+                    b @ (16 | 24 | 32) => b,
+                    _ => 24,
+                };
+                let float = bits == 32 && format.mFormatFlags & kAudioFormatFlagIsFloat != 0;
+                set("AVFormatIDKey", &integer(kAudioFormatLinearPCM as i64));
+                set("AVLinearPCMBitDepthKey", &integer(bits as i64));
+                set("AVLinearPCMIsFloatKey", &NSNumber::numberWithBool(float));
+                set("AVLinearPCMIsBigEndianKey", &NSNumber::numberWithBool(false));
+                set("AVLinearPCMIsNonInterleaved", &NSNumber::numberWithBool(false));
+            }
+            f if f == kAudioFormatAppleLossless => {
+                // Apple Lossless names the depth of what it was made from in its flags.
+                let bits = match format.mFormatFlags {
+                    1 => 16,
+                    2 => 20,
+                    4 => 32,
+                    _ => 24,
+                };
+                set("AVFormatIDKey", &integer(kAudioFormatAppleLossless as i64));
+                set("AVEncoderBitDepthHintKey", &integer(bits));
+            }
+            _ => {
+                set("AVFormatIDKey", &integer(kAudioFormatMPEG4AAC as i64));
+                set("AVEncoderBitRateKey", &integer(aac_bit_rate(data_rate, channels)));
+            }
+        }
+    })
+}
+
+/// The AAC bit rate Medio offers that `data_rate`, the bits a second a track spends, was likely
+/// encoded at: the encoder spends a little under it, and far under it on silence, so it's the
+/// least offered rate at or above, and never under 128 kbps for stereo.
+fn aac_bit_rate(data_rate: f32, channels: i64) -> i64 {
+    // A channel's share: Medio's stereo rates, and half of each for mono.
+    const SHARES: [i64; 5] = [64_000, 80_000, 96_000, 128_000, 160_000];
+    let share = if data_rate.is_finite() && data_rate > 0.0 { data_rate as f64 / channels as f64 } else { 0.0 };
+    let share = SHARES.iter().copied().find(|&s| s as f64 >= 0.95 * share).unwrap_or(160_000);
+    share * channels
+}
+
+/// The codec a picture track is encoded with, by its four-letter code.
+fn codec(track: &AVAssetTrack) -> Codec {
+    match description(track).map(|d| unsafe { d.media_sub_type() }).unwrap_or(0).to_be_bytes() {
+        [b'h', b'v', b'c', b'1'] | [b'h', b'e', b'v', b'1'] => Codec::Hevc,
+        // ProRes 422 HQ, and 4444 kept as close as Medio encodes.
+        [b'a', b'p', b'c', b'h'] | [b'a', b'p', b'4', _] => Codec::ProRes422Hq,
+        [b'a', b'p', b'c', _] => Codec::ProRes422,
+        _ => Codec::H264,
+    }
+}
+
+/// The frame rate a picture track was made at, as near as its file says: the nearest common
+/// rate to its quickest frame.
+fn frame_rate(track: &AVAssetTrack) -> u32 {
+    const RATES: [u32; 8] = [24, 25, 30, 48, 50, 60, 90, 120];
+    let least = seconds(unsafe { track.minFrameDuration() });
+    let fps = if least.is_finite() && least > 0.0 { 1.0 / least } else { (unsafe { track.nominalFrameRate() }) as f64 };
+    if !(fps.is_finite() && fps > 0.0) {
+        return FALLBACK_FPS;
+    }
+    RATES.iter().copied().min_by(|a, b| (*a as f64 - fps).abs().total_cmp(&(*b as f64 - fps).abs())).unwrap_or(FALLBACK_FPS)
+}
+
+/// How a sound track's samples are laid out.
+fn stream(track: &AVAssetTrack) -> Option<AudioStreamBasicDescription> {
+    let format = description(track)?;
+    let asbd = unsafe { CMAudioFormatDescriptionGetStreamBasicDescription(&format) };
+    unsafe { asbd.as_ref() }.copied()
+}
+
+/// A track's first format description.
+#[allow(deprecated)]
+fn description(track: &AVAssetTrack) -> Option<CFRetained<CMFormatDescription>> {
+    let first: Retained<AnyObject> = unsafe { track.formatDescriptions() }.firstObject()?;
+    let raw = NonNull::new(Retained::as_ptr(&first) as *mut CMFormatDescription)?;
+    // SAFETY: a track's format descriptions are CMFormatDescriptions; this keeps one of its own.
+    Some(unsafe { CFRetained::retain(raw) })
+}
+
+/// A composition's tracks, as the asset tracks a reader output takes.
+fn tracks<T: objc2::Message>(list: &NSArray<T>) -> Retained<NSArray<AVAssetTrack>> {
+    // SAFETY: called on lists of composition tracks, which are asset tracks.
+    let all: Vec<Retained<AVAssetTrack>> = list.to_vec().into_iter().map(|t| unsafe { Retained::cast_unchecked(t) }).collect();
+    NSArray::from_retained_slice(&all)
+}
+
+/// A settings dictionary filled in by `fill`, keyed by AVFAudio's names, which are their strings.
+fn settings(fill: impl FnOnce(&dyn Fn(&str, &AnyObject))) -> Retained<NSDictionary<NSString, AnyObject>> {
+    let dict = NSMutableDictionary::<NSString, AnyObject>::new();
+    fill(&|k: &str, v: &AnyObject| {
+        dict.insert(&*NSString::from_str(k), v);
+    });
+    dict.into_super()
+}
+
+/// A completion block that says it's done once, on `tx`.
+fn once(tx: std::sync::mpsc::Sender<()>) -> RcBlock<dyn Fn()> {
+    let tx = Mutex::new(Some(tx));
+    RcBlock::new(move || {
+        if let Some(tx) = tx.lock().ok().and_then(|mut t| t.take()) {
+            let _ = tx.send(());
+        }
+    })
+}
+
+fn wait(rx: &Receiver<()>) -> Result<()> {
+    match rx.recv_timeout(STALLED) {
+        Ok(()) | Err(RecvTimeoutError::Disconnected) => Ok(()),
+        Err(RecvTimeoutError::Timeout) => Err(Error::new(ACTION, "macOS didn’t finish the file")),
+    }
+}
+
+fn said(error: Option<Retained<NSError>>) -> Option<String> {
+    error.map(|e| e.localizedDescription().to_string())
 }
 
 /// The kind of file `path` names, by its extension: those Medio saves.
@@ -125,4 +496,8 @@ fn ticks(seconds: f64) -> i64 {
 
 fn time(ticks: i64) -> CMTime {
     unsafe { CMTime::new(ticks, TICKS) }
+}
+
+fn seconds(time: CMTime) -> f64 {
+    unsafe { time.seconds() }
 }

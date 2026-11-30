@@ -10,7 +10,7 @@ use crate::library::Recording;
 use crate::state::{Block, Blocker, Grid, METER_H, Mode, NoticeAction, Rec, RenameAt, SCOPE_BARS, SCOPE_BAR_W, SCOPE_H, SCOPE_PITCH, Signal, State};
 use medio_screen::{Area, Codec, Display, FRAME_RATES, Quality, Resolution, VideoSettings, WindowFrame, WindowedApp};
 use medio_tap::{AAC_KBPS, AudioSettings, Channels, Depth, Format, Permission, SAMPLE_RATES};
-use rune::{Align, Color, Drag, El, Phase, PopupItem, PopupMenu, ScrollFade, ScrollSpec, col, el, icon, row, text};
+use rune::{Align, Color, Drag, El, Phase, Pixels, PopupItem, PopupMenu, ScrollFade, ScrollSpec, col, el, icon, row, text};
 use std::sync::Arc;
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Placement, Popover, SegmentedControl, TextInput};
 use std::path::Path;
@@ -1261,15 +1261,32 @@ fn screen_large(s: &State, l: &Look) -> El {
     large(l, "entire-screen", map, format!("Everything on {name}"), &body, None)
 }
 
-/// Screen › Area at rest: the chosen display alone, as big as the card allows, with the area
-/// marked on it. Drawn from the window list, as Entire Screen's map is; nothing is captured.
-fn area_large(s: &State, l: &Look) -> El {
-    let Some(d) = s.display().filter(|d| !s.display_missing() && d.frame[2] > 0.0 && d.frame[3] > 0.0) else { return screen_large(s, l) };
+/// Screen › Area's display and the size its picture takes, as big as the card allows.
+fn area_fit(s: &State) -> Option<(&Display, f32, f32)> {
+    let d = s.display().filter(|d| !s.display_missing() && d.frame[2] > 0.0 && d.frame[3] > 0.0)?;
     let room = s.scope.room.get();
     // What the words under it take, as for the map.
     let (bw, bh) = ((room[0] - 32.0).max(120.0), (room[1] - 78.0).clamp(MAP_MIN, MAP_MAX));
     let scale = (bw as f64 / d.frame[2]).min(bh as f64 / d.frame[3]);
-    let (w, h) = ((d.frame[2] * scale).floor() as f32, (d.frame[3] * scale).floor() as f32);
+    Some((d, (d.frame[2] * scale).floor() as f32, (d.frame[3] * scale).floor() as f32))
+}
+
+/// Whether the Record page shows Screen › Area's editor, the card's room allowing, as
+/// [`source`] decides: the display it's for, and how wide its picture is in points. What the
+/// page takes a picture of, and how large (`State::poll`).
+pub fn area_drawn(s: &State) -> Option<(u32, f32)> {
+    let large = s.prefs.kind == Kind::Screen && s.mode == Mode::EntireMac && s.area && fills(s) && s.scope.room.get()[1] >= LARGE_MIN_SCREEN;
+    if !large {
+        return None;
+    }
+    area_fit(s).map(|(d, w, _)| (d.id, w))
+}
+
+/// Screen › Area at rest: the chosen display alone, as big as the card allows, with the area
+/// marked on it. It shows the display as it is, a picture taken about once a second; until one
+/// comes, a sketch drawn from the window list, as Entire Screen's map is.
+fn area_large(s: &State, l: &Look) -> El {
+    let Some((d, w, h)) = area_fit(s) else { return screen_large(s, l) };
     let part = d.area(s.area_of(d.id));
     let name = if s.displays.len() > 1 { short_display(&d.name) } else { "the screen".to_owned() };
     let body = [
@@ -1358,7 +1375,11 @@ fn area_editor(s: &State, l: &Look, d: &Display, w: f32, h: f32) -> El {
     let (aw, ah) = (((fx + fw) * w as f64).round() as f32 - ax, ((fy + fh) * h as f64).round() as f32 - ay);
     let name = short_display(&d.name);
     let tile = el().pin(Some(0.0), Some(0.0), None, None).size(w, h).radius(6.0);
-    let picture = display_picture(s, l, d, w, h, false, true, &name, tile, (1.0, l.meter_edge), Some([ax, ay, aw, ah])).inert();
+    let picture = match s.area_shot_of {
+        Some((on, ..)) if on == id => display_shot(l, &s.area_shot, w, &name, tile),
+        _ => display_picture(s, l, d, w, h, false, true, &name, tile, (1.0, l.meter_edge), Some([ax, ay, aw, ah])),
+    }
+    .inert();
     // What's left out, dimmed: four bands around the area, inside the picture's rounded corners.
     let shade = srgb(0, 0, 0).alpha(if l.dark { 0.62 } else { 0.38 });
     let band = |x: f32, y: f32, bw: f32, bh: f32| (bw > 0.0 && bh > 0.0).then(|| el().pin(Some(x), Some(y), None, None).size(bw, bh).fill(shade));
@@ -1637,7 +1658,6 @@ fn mix(a: Color, b: Color, t: f32) -> Color {
 /// area editor's shade dims the rest: app icons draw over shapes drawn after them.
 #[allow(clippy::too_many_arguments)]
 fn display_picture(s: &State, l: &Look, d: &Display, dw: f32, dh: f32, picks: bool, on: bool, name: &str, tile: El, edge: (f32, Color), area: Option<[f32; 4]>) -> El {
-    let k = &l.k;
     let full = |e: El| e.pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
     let (sx, sy) = (dw as f64 / d.frame[2], dh as f64 / d.frame[3]);
     let wall = if on { mix(l.well, l.accent, if l.dark { 0.1 } else { 0.06 }) } else { l.well };
@@ -1683,7 +1703,33 @@ fn display_picture(s: &State, l: &Look, d: &Display, dw: f32, dh: f32, picks: bo
     });
     // The menu bar's strip, which Entire Screen records and an app-only take doesn't.
     let bar = (d.main && !picks).then(|| el().pin(Some(0.0), Some(0.0), Some(0.0), None).h((24.0 * sy as f32).clamp(2.0, 5.0)).fill(if l.dark { srgb(0x4a, 0x4c, 0x53) } else { srgb(0xd9, 0xdb, 0xdf) }));
-    let label = row()
+    let label = display_label(l, name, dw, on);
+    tile.fill(wall)
+        .clip_rounded(6.0)
+        .child(full(el()).opacity(if on { 1.0 } else { 0.55 }).children(windows).children(bar))
+        .child(label)
+        // Drawn over the windows, which run to the display's edges.
+        .child(full(el()).radius(6.0).border(edge.0, edge.1))
+        .a11y_hidden()
+}
+
+/// A display's tile as a picture taken of it, `dw` points wide, with its name in a corner as
+/// [`display_picture`] has it. Medio's own window is left out, as a take leaves it out.
+fn display_shot(l: &Look, shot: &Pixels, dw: f32, name: &str, tile: El) -> El {
+    tile.fill(l.well)
+        .clip_rounded(6.0)
+        .pixels(shot)
+        .child(display_label(l, name, dw, true))
+        // A light desktop would melt into the light well without an edge, and a border on the
+        // picture itself sits under its pixels: draw it over them.
+        .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(6.0).border(1.0, if l.dark { Color::WHITE.alpha(0.12) } else { Color::BLACK.alpha(0.16) }))
+        .a11y_hidden()
+}
+
+/// A display tile's name, in its bottom-left corner; `on` for the display chosen.
+fn display_label(l: &Look, name: &str, dw: f32, on: bool) -> El {
+    let k = &l.k;
+    row()
         .pin(Some(6.0), None, None, Some(6.0))
         .h(18.0)
         .px(6.0)
@@ -1696,14 +1742,7 @@ fn display_picture(s: &State, l: &Look, d: &Display, dw: f32, dh: f32, picks: bo
                 .color(if on { k.c.text_strong } else { k.c.text_muted })
                 .truncate()
                 .max_w(dw - 24.0),
-        );
-    tile.fill(wall)
-        .clip_rounded(6.0)
-        .child(full(el()).opacity(if on { 1.0 } else { 0.55 }).children(windows).children(bar))
-        .child(label)
-        // Drawn over the windows, which run to the display's edges.
-        .child(full(el()).radius(6.0).border(edge.0, edge.1))
-        .a11y_hidden()
+        )
 }
 
 /// While a take runs, the source can't change: say what's being recorded instead.

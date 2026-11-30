@@ -15,14 +15,14 @@
 
 - **Records sound or the screen.** Audio records what the Mac plays; Screen records a display with its sound. Switch between them in the toolbar.
 - **Records the whole Mac or chosen apps.** Pick Entire Mac (or Entire Screen, on the display you choose), or switch to Apps and choose any mix of what's running. Apps making sound show a live "Playing" badge.
-- **Records part of the screen.** Screen › Area records a rectangle you draw, move and resize on a picture of the display, and remembers it for each display. A screen recording of apps is cut to fit their windows, and picking an app on another display switches to it.
+- **Records part of the screen.** Screen › Area records a rectangle you draw, move and resize on a picture of the display as it is, taken again every second and with Medio's own window left out as the recording leaves it out, and remembers it for each display. A screen recording of apps is cut to fit their windows, and picking an app on another display switches to it.
 - **Lets you tune the quality.** Audio: AAC at 128–320 kbps, Apple Lossless at 16 or 24-bit, WAV at 16-bit, 24-bit or 32-bit float; the Mac's own sample rate or 44.1, 48 or 96 kHz, stereo or mono. Screen: H.264, HEVC or ProRes 422 (or 422 HQ), native size down to 720p, 24–120 fps, four quality levels, and whether to show the pointer, rings around clicks and the sound. The popover shows how much space a minute takes.
 - **Shows what it's recording.** A scrolling waveform, left and right meters with peak hold and peak readouts, the elapsed time and the file's size as it grows; a screen recording also shows its live picture. It tells you when it has heard only silence, when the sound drops out, and when the encoder is dropping frames.
 - **Starts from anywhere.** ⌥⌘R (or a shortcut of your own) starts and stops a recording from any app, and the menu-bar item shows the elapsed time. If something stands in the way, such as no app picked or no permission yet, the menus offer the fix instead of a Start that does nothing.
 - **Has a Settings window.** ⌘, sets where recordings go, the global shortcut, and whether Medio opens at login.
 - **Keeps a library.** Takes are grouped by day, each with its waveform or first frame, length, format and size. Play one in place, right-click it for more, or drag it into Finder, Mail or Messages.
 - **Gives each take its own page.** Watch or scrub it, skip 15 seconds, rename it in place (the file is renamed too), copy it, show it in Finder or move it to the Trash, with Undo.
-- **Trims a take.** Trim (⌘T) turns the scrubber into a bar with yellow handles at each end: drag them, or press I and O at the playhead. To cut a part out, press X (or Cut…), click where it starts and where it ends, and press ⌫; or drag across it. Playback skips what's cut. ⌘Z steps back. Save as New Take puts a "… Trimmed" copy beside the original; Replace moves the original to the Trash, where ⌘Z brings it back. Cuts are instant, with nothing encoded again, and land on the exact frame or sample. It works the same on a sound, by its waveform.
+- **Trims a take.** Trim (⌘T) turns the scrubber into a bar with yellow handles at each end: drag them, or press I and O at the playhead. To choose a part, press X (or Cut…) and click where it starts and where it ends, or drag across it. Then press ⌫ to cut it out, or pick a speed for it from Speed, 0.5× to 8× (with nothing chosen, Speed sets the whole take). Playback skips what's cut and plays each part at its speed. ⌘Z steps back. Save as New Take puts a "… Trimmed" copy beside the original; Replace moves the original to the Trash, where ⌘Z brings it back. Cuts are instant, with nothing encoded again, and land on the exact frame or sample. A take with a part at another speed is encoded again when saved, in its own codec, frame rate and sound format, with the sound kept at its pitch. It works the same on a sound, by its waveform.
 
 | Picking apps | Library |
 | --- | --- |
@@ -83,11 +83,12 @@ While trimming:
 | Keys | Does |
 | --- | --- |
 | I, O | Start or end at the playhead |
-| X | Mark a part to cut: click where it starts, then where it ends |
+| X | Mark a part: click where it starts, then where it ends |
 | Return, while marking | Mark at the playhead |
 | ⌫ | Cut out the part marked or dragged across |
+| [, ] | Play the part slower or faster (the whole take, with none chosen) |
 | ⌘Z | Step back |
-| Space | Play what's kept |
+| Space | Play what's kept, at its speeds |
 | Return | Save as New Take |
 | Esc | Stop marking, or cancel |
 

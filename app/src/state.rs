@@ -124,6 +124,8 @@ const QUIET_SECONDS: f64 = 3.0;
 const FIRST_SECONDS: f64 = 6.0;
 /// −54 dBFS, the meters' floor: below it, nothing is playing.
 const QUIET_LEVEL: f32 = 0.002;
+/// Seconds between Screen › Area's pictures of the display.
+const AREA_SHOT_EVERY: f64 = 1.0;
 
 /// Why the Record button can't start a take right now.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -927,6 +929,11 @@ pub struct State {
     /// What a running screen capture records, a small copy twice a second; and its size once one came.
     pub preview: Pixels,
     pub preview_size: Option<(u32, u32)>,
+    /// Screen › Area's picture of the display, taken about once a second while the area editor
+    /// shows; and whose display it is, and its size, once one came. Until then, and for another
+    /// display, the editor draws a sketch of its windows.
+    pub area_shot: Pixels,
+    pub area_shot_of: Option<(u32, u32, u32)>,
     pub rec: Rec,
     pub scope: Scope,
     pub library: Vec<Recording>,
@@ -1100,6 +1107,8 @@ pub struct State {
     room_asked: Vec<(PathBuf, f64)>,
     /// When the Record page last asked for the room left.
     room_t: f64,
+    /// The display the area editor last asked for a picture of, and when.
+    area_asked: Option<(u32, f64)>,
     /// What the app chips last showed (the take above them, and audio or screen), so a change
     /// that shrinks their room brings a picked chip back into view.
     chips_shown: Option<(Option<String>, Kind)>,
@@ -1235,6 +1244,8 @@ pub fn init() -> State {
         thumbs: HashMap::new(),
         preview: Pixels::new(),
         preview_size: None,
+        area_shot: Pixels::new(),
+        area_shot_of: None,
         rec: Rec::Idle,
         scope: Scope::new(),
         library: Vec::new(),
@@ -1297,6 +1308,7 @@ pub fn init() -> State {
         room: std::collections::HashMap::new(),
         room_asked: Vec::new(),
         room_t: f64::NEG_INFINITY,
+        area_asked: None,
         chips_shown: None,
         reveal_chip: None,
         last_take: None,
@@ -1818,6 +1830,16 @@ impl State {
             self.room_asked.push((dir.clone(), self.clock));
             self.engine.sample_room(dir, file);
         }
+    }
+
+    /// A picture of display `id` for Screen › Area came (`Msg::Shot`): it draws from the next
+    /// frame. Whether the page changes: only where it drew the sketch before, or the picture's
+    /// size changed. One that couldn't be taken leaves the last, which the next may replace.
+    fn shot(&mut self, id: u32, frame: Option<medio_screen::Frame>) -> bool {
+        let Some(f) = frame.filter(|_| self.screen_allowed == Some(true)) else { return false };
+        let of = Some((id, f.width, f.height));
+        self.area_shot.set(f.width, f.height, f.rgba);
+        std::mem::replace(&mut self.area_shot_of, of) != of
     }
 
     /// What a read of the room left found: kept for its folder, and the room on the take's volume
@@ -4534,16 +4556,21 @@ impl State {
         if player.is_playing() {
             player.pause();
         } else {
-            match keep {
+            let at = player.time();
+            let from = match &keep {
                 // Trimming, it plays what's kept: from its start, at its end or before it.
-                Some(e) if ended || e.ended(player.time()) || player.time() < e.start => player.seek(e.start),
-                Some(e) => {
-                    if let Some(to) = e.skip(player.time()) {
-                        player.seek(to);
-                    }
-                }
-                None if ended => player.seek(0.0),
-                None => {}
+                Some(e) if ended || e.ended(at) || at < e.start => Some(e.start),
+                Some(e) => e.skip(at),
+                None if ended => Some(0.0),
+                None => None,
+            };
+            if let Some(to) = from {
+                player.seek(to);
+            }
+            // At the speed the trim gives where it plays from; as recorded otherwise.
+            let rate = keep.as_ref().map_or(1.0, |e| e.rate_at(from.unwrap_or(at))) as f32;
+            if player.rate() != rate {
+                player.set_rate(rate);
             }
             player.play();
         }
@@ -4672,6 +4699,27 @@ impl State {
         let Some((a, b)) = trim.chosen.take() else { return false };
         trim.step(|e| e.cut(a, b));
         true
+    }
+
+    /// A speed for the part chosen, or for the whole take between its ends where none is: a step
+    /// Undo goes back on. The part stays chosen, to be given another. Whether it changed anything.
+    pub fn trim_speed(&mut self, rate: f64) -> bool {
+        let Some(trim) = self.trim.as_mut().filter(|t| t.saving.is_none()) else { return false };
+        let (a, b) = trim.chosen.unwrap_or((trim.edit.start, trim.edit.end));
+        trim.step(|e| e.set_speed(a, b, rate))
+    }
+
+    /// [ and ]: the part chosen, or the whole take where none is, a speed slower or faster, as
+    /// Speed's menu lists them. Whether it changed.
+    pub fn trim_speed_step(&mut self, by: i32) -> bool {
+        use crate::trim::SPEEDS;
+        let Some(trim) = self.trim.as_ref().filter(|t| t.saving.is_none() && t.marking.is_none()) else { return false };
+        let (a, b) = trim.chosen.unwrap_or((trim.edit.start, trim.edit.end));
+        // Where it plays at more than one speed, the step is from as recorded.
+        let now = trim.edit.rate_of(a, b).unwrap_or(1.0);
+        let at = SPEEDS.iter().position(|&r| r >= now - 1e-9).unwrap_or(SPEEDS.len() - 1) as i32;
+        let to = SPEEDS[(at + by).clamp(0, SPEEDS.len() as i32 - 1) as usize];
+        self.trim_speed(to)
     }
 
     /// ⌘Z while trimming: back a step. Whether there was one.
@@ -4809,7 +4857,10 @@ impl State {
             trim.chosen = None;
         }
         if !self.demo {
-            self.engine.trim(from, draft, edit.keep(), replace);
+            // A part at another speed is encoded at the take's own frame rate, and at the
+            // quality recordings are made at now.
+            let how = medio_screen::Reencode { fps: from.video.as_ref().map(|v| v.fps), quality: self.prefs.video.quality };
+            self.engine.trim(from, draft, edit.pieces(), how, replace);
         }
     }
 
@@ -4879,11 +4930,15 @@ impl State {
         }
     }
 
-    /// Trimming, playback keeps to what's kept: over each cut, and it stops at the end. A drag on
-    /// the bar has the playhead where the pointer is.
-    /// How long until it next has to look, while it plays.
+    /// Trimming, playback keeps to what's kept: over each cut, each part at its speed, and it
+    /// stops at the end. A drag on the bar has the playhead where the pointer is. How long until
+    /// it next has to look, while it plays.
     fn keep_to_trim(&mut self) -> Option<f64> {
         let clock = self.clock;
+        // Away from a trim, a take plays as it was recorded.
+        if let Some(p) = self.playback.as_ref().filter(|p| self.trim.as_ref().is_none_or(|t| t.id != p.id) && p.player.rate() != 1.0) {
+            p.player.set_rate(1.0);
+        }
         let trim = self.trim.as_mut().filter(|t| t.grab.is_none() && t.saving.is_none())?;
         let player = self.playback.as_ref().filter(|p| p.id == trim.id && p.player.is_playing()).map(|p| &p.player)?;
         let t = player.time();
@@ -4900,8 +4955,13 @@ impl State {
             }
             return Some(0.03);
         }
-        let next = trim.edit.cuts_shown().map(|c| c.0).chain([trim.edit.end]).filter(|&b| b > t).fold(f64::INFINITY, f64::min);
-        Some(next - t)
+        // Each part at its speed, the wait until the next change taken at that speed.
+        let rate = trim.edit.rate_at(t);
+        if player.rate() != rate as f32 {
+            player.set_rate(rate as f32);
+        }
+        let next = trim.edit.cuts_shown().map(|c| c.0).chain([trim.edit.end]).chain(trim.edit.next_speed(t)).filter(|&b| b > t).fold(f64::INFINITY, f64::min);
+        Some((next - t) / rate)
     }
 
     // Frame loop
@@ -4957,6 +5017,11 @@ impl State {
                 changed |= self.roomed(dir, free, bytes);
                 continue;
             }
+            // So does a new picture of the display for Screen › Area, which draws without one.
+            if let Msg::Shot(id, frame) = msg {
+                changed |= self.shot(id, frame);
+                continue;
+            }
             changed = true;
             self.apply(msg, tx);
         }
@@ -4975,6 +5040,18 @@ impl State {
             }
             tx.wake_after(std::time::Duration::from_secs(2));
         }
+        // Screen › Area shows its display as it is: a picture taken off the UI thread about once
+        // a second while the editor shows, and at once for a display just chosen. Never before
+        // the grant, which would make macOS prompt.
+        if self.screen == Screen::Record && self.screen_allowed == Some(true)
+            && let Some((id, width)) = crate::ui::area_drawn(self) {
+                if self.area_asked.is_none_or(|(on, at)| on != id || t - at >= AREA_SHOT_EVERY) {
+                    self.area_asked = Some((id, t));
+                    // Pixels for points on a Retina screen; a smaller one scales it down.
+                    self.engine.snapshot(id, (width * 2.0).ceil() as u32);
+                }
+                tx.wake_after(std::time::Duration::from_secs_f64(AREA_SHOT_EVERY));
+            }
         let pending = self.icons.values().filter(|i| !i.is_ready()).count();
         if pending != self.icons_pending {
             self.icons_pending = pending;
@@ -5564,6 +5641,9 @@ impl State {
             Msg::Room(dir, free, bytes) => {
                 self.roomed(dir, free, bytes);
             }
+            Msg::Shot(id, frame) => {
+                self.shot(id, frame);
+            }
             Msg::Apps(apps) => {
                 for p in apps.iter().filter_map(|a| a.app_path.clone()).collect::<Vec<_>>() {
                     self.ensure_icon(&p);
@@ -5573,6 +5653,10 @@ impl State {
             Msg::Permission(p) => self.permission = p,
             Msg::Screen(allowed, displays) => {
                 self.screen_allowed = Some(allowed);
+                // Without the grant, a picture kept from before it would never change again.
+                if !allowed {
+                    self.area_shot_of = None;
+                }
                 self.displays = displays;
             }
             Msg::Windows(windows) => {
