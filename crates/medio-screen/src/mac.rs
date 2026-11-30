@@ -26,7 +26,7 @@ use objc2_av_foundation::{
     AVVideoCodecTypeHEVC, AVVideoColorPrimariesKey, AVVideoColorPrimaries_ITU_R_709_2,
     AVVideoColorPropertiesKey, AVVideoCompressionPropertiesKey, AVVideoExpectedSourceFrameRateKey,
     AVVideoHeightKey, AVVideoMaxKeyFrameIntervalDurationKey, AVVideoProfileLevelH264HighAutoLevel,
-    AVVideoProfileLevelKey, AVVideoTransferFunctionKey, AVVideoTransferFunction_ITU_R_709_2,
+    AVVideoProfileLevelKey, AVVideoScalingModeKey, AVVideoScalingModeResize, AVVideoTransferFunctionKey, AVVideoTransferFunction_ITU_R_709_2,
     AVURLAsset, AVVideoWidthKey, AVVideoYCbCrMatrixKey, AVVideoYCbCrMatrix_ITU_R_709_2,
 };
 use objc2_core_audio_types::{AudioBuffer, AudioBufferList, kAudioFormatFlagIsFloat, kAudioFormatLinearPCM, kAudioFormatMPEG4AAC};
@@ -407,13 +407,18 @@ fn configuration(settings: &VideoSettings, width: u32, height: u32, fps: u32, cr
 // ---------------------------------------------------------------------------
 // Encoder
 
+/// The writer's settings to encode a picture as `codec` at `width` × `height` and `fps`, at
+/// `bits` a second where the codec takes a rate. `resize` scales a picture of another size to it.
 pub(crate) fn video_settings(
-    settings: &VideoSettings,
+    codec: Codec,
     width: u32,
     height: u32,
     fps: u32,
+    bits: Option<u64>,
+    resize: bool,
 ) -> Result<Retained<NSDictionary<NSString, AnyObject>>> {
-    let codec = match settings.codec {
+    let name = codec;
+    let codec = match codec {
         Codec::H264 => key(unsafe { AVVideoCodecTypeH264 }, "H.264")?,
         Codec::Hevc => key(unsafe { AVVideoCodecTypeHEVC }, "HEVC")?,
         Codec::ProRes422 => key(unsafe { AVVideoCodecTypeAppleProRes422 }, "ProRes 422")?,
@@ -423,6 +428,13 @@ pub(crate) fn video_settings(
     dict.insert(key(unsafe { AVVideoCodecKey }, "AVVideoCodecKey")?, codec);
     dict.insert(key(unsafe { AVVideoWidthKey }, "AVVideoWidthKey")?, &*integer(width as i64));
     dict.insert(key(unsafe { AVVideoHeightKey }, "AVVideoHeightKey")?, &*integer(height as i64));
+    if resize {
+        // The whole picture, its shape kept: the size asked for has it.
+        dict.insert(
+            key(unsafe { AVVideoScalingModeKey }, "AVVideoScalingModeKey")?,
+            key(unsafe { AVVideoScalingModeResize }, "AVVideoScalingModeResize")?,
+        );
+    }
 
     let color = NSMutableDictionary::<NSString, AnyObject>::new();
     color.insert(
@@ -439,7 +451,7 @@ pub(crate) fn video_settings(
     );
     dict.insert(key(unsafe { AVVideoColorPropertiesKey }, "AVVideoColorPropertiesKey")?, &*color);
 
-    if let Some(bits) = settings.video_bit_rate(width, height, fps) {
+    if let Some(bits) = bits {
         let compression = NSMutableDictionary::<NSString, AnyObject>::new();
         compression.insert(key(unsafe { AVVideoAverageBitRateKey }, "AVVideoAverageBitRateKey")?, &*integer(bits as i64));
         compression.insert(
@@ -451,7 +463,7 @@ pub(crate) fn video_settings(
             key(unsafe { AVVideoMaxKeyFrameIntervalDurationKey }, "AVVideoMaxKeyFrameIntervalDurationKey")?,
             &*number(2.0),
         );
-        if settings.codec == Codec::H264 {
+        if name == Codec::H264 {
             compression.insert(
                 key(unsafe { AVVideoProfileLevelKey }, "AVVideoProfileLevelKey")?,
                 key(unsafe { AVVideoProfileLevelH264HighAutoLevel }, "H.264 High profile")?,
@@ -516,7 +528,7 @@ fn encoder(path: &Path, settings: &VideoSettings, width: u32, height: u32, fps: 
     }
 
     let video_type = key(unsafe { AVMediaTypeVideo }, "video")?;
-    let video_out = video_settings(settings, width, height, fps)?;
+    let video_out = video_settings(settings.codec, width, height, fps, settings.video_bit_rate(width, height, fps), false)?;
     if !unsafe { writer.canApplyOutputSettings_forMediaType(Some(&video_out), video_type) } {
         return Err(Error::new(ACTION, format!("this Mac can’t encode {} at {width}×{height}", settings.codec.label())));
     }

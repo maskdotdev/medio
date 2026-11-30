@@ -54,8 +54,9 @@ impl Part {
     }
 }
 
-/// How a take's picture is encoded again when a part of it plays at another speed. Its codec and
-/// size are its file's; these are what its file doesn't say for certain.
+/// How a take's picture is encoded again, when a part of it plays at another speed or it's made
+/// smaller. Its codec and size are its file's unless `shrink` changes them; these are what its
+/// file doesn't say for certain.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Reencode {
     /// The frame rate it was recorded at, where it's known: a screen's frames come unevenly, so
@@ -63,6 +64,125 @@ pub struct Reencode {
     pub fps: Option<u32>,
     /// The quality to encode it at, as a recording is.
     pub quality: Quality,
+    /// How to make it smaller: anything but none encodes it again, whatever the parts' speeds.
+    pub shrink: Shrink,
+}
+
+/// What [`cut`] made: how long it plays, and how its picture was encoded, where it was encoded
+/// again.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Made {
+    pub seconds: f64,
+    pub plan: Option<Plan>,
+}
+
+/// Making a take smaller as it's cut: each None keeps the take's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Shrink {
+    /// The tallest the picture may be, in pixels: a taller one is scaled down, its shape kept.
+    pub height: Option<u32>,
+    /// How much detail the picture keeps.
+    pub quality: Option<Quality>,
+    /// The most the file may take, in bytes: the picture's size, frame rate and bit rate, and the
+    /// sound's, are chosen to fit, in place of `height` and `quality`.
+    pub under: Option<u64>,
+}
+
+/// A take's picture as its file has it, for [`Shrink::plan`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Picture {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub codec: Codec,
+    /// The bits a second its file spends on it, where that's known; 0 where it isn't.
+    pub rate: f64,
+}
+
+/// How a take's picture, and its sound, are encoded again: what [`Shrink::plan`] chooses.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Plan {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub codec: Codec,
+    /// The picture's bits a second; None for ProRes, whose size sets them.
+    pub video: Option<u64>,
+    /// The sound's bits a second, as AAC; None keeps it as it is.
+    pub sound: Option<u64>,
+}
+
+impl Plan {
+    /// About the most `seconds` of it take, in bytes, its sound at `sound_rate` bits a second
+    /// where the plan keeps it as it is. None for ProRes, whose rate the plan doesn't say.
+    pub fn bytes(&self, seconds: f64, sound_rate: f64) -> Option<f64> {
+        let video = self.video? as f64;
+        Some((video + self.sound.map_or(sound_rate, |s| s as f64)) * seconds.max(0.0) / 8.0)
+    }
+}
+
+/// The heights a picture made to fit under a size may be scaled to, after its own.
+const UNDER_HEIGHTS: [u32; 5] = [1440, 1080, 720, 540, 360];
+/// Bits a pixel a frame, as H.264: enough for a screen's text and edges to stay clear, which a
+/// picture made to fit gets where any size does; and the least it's made with at its smallest.
+const FAIR_BITS: f64 = 0.05;
+const LEAST_BITS: f64 = 0.015;
+/// The share of a size to fit under that the picture and sound are given: the rest is for the
+/// file's own bookkeeping and an encoder that runs a little over.
+const UNDER_MARGIN: f64 = 0.92;
+
+impl Shrink {
+    /// The heights offered to scale a picture down to.
+    pub const HEIGHTS: [u32; 3] = [1080, 720, 480];
+    /// The qualities offered to encode a picture at.
+    pub const QUALITIES: [Quality; 3] = [Quality::High, Quality::Medium, Quality::Low];
+    /// The sizes offered to fit under, in bytes.
+    pub const UNDER: [u64; 3] = [50_000_000, 25_000_000, 10_000_000];
+
+    pub fn is_none(&self) -> bool {
+        *self == Shrink::default()
+    }
+
+    /// How a take's picture `from`, playing `seconds` once cut, is encoded again: at `quality`
+    /// where this doesn't say, with its sound's `channels` where it has sound. Smaller never
+    /// spends more bits than the take did. None where it can't fit under the size asked for.
+    pub fn plan(&self, from: Picture, quality: Quality, seconds: f64, channels: Option<u32>) -> Option<Plan> {
+        let (w, h) = (from.width.max(2) as f64, from.height.max(2) as f64);
+        let at = move |tallest: u32| {
+            let scale = if h > tallest as f64 { tallest as f64 / h } else { 1.0 };
+            let even = |v: f64| ((v * scale / 2.0).round() as u32).max(1) * 2;
+            (even(w), even(h))
+        };
+        let cap = |bits: u64| if !self.is_none() && from.rate > 0.0 { bits.min(from.rate as u64) } else { bits };
+        let Some(bytes) = self.under else {
+            let (width, height) = at(self.height.unwrap_or(u32::MAX));
+            // ProRes is for editing, and only smaller as it's made smaller: made smaller in any way,
+            // it's H.264, at High unless asked for less, and its sound (PCM, as Medio records it
+            // with ProRes) is AAC, at the most Medio records.
+            let to_h264 = !self.is_none() && from.codec.is_prores();
+            let codec = if to_h264 { Codec::H264 } else { from.codec };
+            let quality = self.quality.unwrap_or(if to_h264 { Quality::High } else { quality });
+            let settings = VideoSettings { codec, quality, ..VideoSettings::default() };
+            let video = settings.video_bit_rate(width, height, from.fps).map(cap);
+            let sound = channels.filter(|_| to_h264).map(|c| 160_000 * c.clamp(1, 2) as u64);
+            return Some(Plan { width, height, fps: from.fps, codec, video, sound });
+        };
+        if !(seconds.is_finite() && seconds > 0.0 && bytes > 0) {
+            return None;
+        }
+        // A file made to share: H.264, which everything plays, at no more than 30 frames a second.
+        let fps = from.fps.clamp(1, 30);
+        let budget = bytes as f64 * 8.0 * UNDER_MARGIN / seconds;
+        let sound = channels.map(|c| if budget >= 2_000_000.0 { 64_000 } else { 48_000 } * c.clamp(1, 2) as u64);
+        let video = budget - sound.unwrap_or(0) as f64;
+        let enough = |(w, h): (u32, u32), bits: f64| video >= w as f64 * h as f64 * fps as f64 * bits;
+        // The tallest picture that gets fair bits, else the least size, where it gets the least.
+        let sizes = std::iter::once(from.height).chain(UNDER_HEIGHTS.into_iter().filter(|&t| t < from.height)).map(at);
+        let (width, height) = sizes.clone().find(|&s| enough(s, FAIR_BITS)).or_else(|| sizes.clone().next_back().filter(|&s| enough(s, LEAST_BITS)))?;
+        // Never more than High would give it: the rest of the size isn't needed.
+        let high = VideoSettings { codec: Codec::H264, quality: Quality::High, ..VideoSettings::default() }.video_bit_rate(width, height, fps).unwrap_or(u64::MAX);
+        Some(Plan { width, height, fps, codec: Codec::H264, video: Some(cap((video as u64).min(high))), sound })
+    }
 }
 
 /// A display that can be recorded.
@@ -535,6 +655,80 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A 3:14 take of a Retina display at 60 fps, as HEVC at about 17 Mbps.
+    fn take() -> Picture {
+        Picture { width: 3024, height: 1964, fps: 60, codec: Codec::Hevc, rate: 17_000_000.0 }
+    }
+
+    #[test]
+    fn nothing_to_shrink_keeps_the_picture() {
+        let plan = Shrink::default().plan(take(), Quality::High, 194.0, Some(2)).unwrap();
+        assert_eq!((plan.width, plan.height, plan.fps, plan.codec, plan.sound), (3024, 1964, 60, Codec::Hevc, None));
+        // Its own rate, uncapped: a part at another speed is encoded as recordings are.
+        assert_eq!(plan.video, VideoSettings { codec: Codec::Hevc, ..Default::default() }.video_bit_rate(3024, 1964, 60));
+    }
+
+    #[test]
+    fn a_height_scales_down_keeping_the_shape() {
+        let plan = Shrink { height: Some(720), ..Default::default() }.plan(take(), Quality::High, 194.0, Some(2)).unwrap();
+        assert_eq!(plan.height, 720);
+        assert_eq!(plan.width % 2, 0);
+        assert!((plan.width as f64 / 720.0 - 3024.0 / 1964.0).abs() < 0.01);
+        assert_eq!((plan.fps, plan.codec), (60, Codec::Hevc));
+        // Never scaled up.
+        let plan = Shrink { height: Some(1080), ..Default::default() }.plan(Picture { width: 1280, height: 720, ..take() }, Quality::High, 10.0, None).unwrap();
+        assert_eq!((plan.width, plan.height), (1280, 720));
+    }
+
+    #[test]
+    fn smaller_never_spends_more_than_the_take() {
+        let thin = Picture { rate: 900_000.0, ..take() };
+        let plan = Shrink { quality: Some(Quality::High), ..Default::default() }.plan(thin, Quality::High, 194.0, None).unwrap();
+        assert_eq!(plan.video, Some(900_000));
+        // ProRes takes a quality as H.264.
+        let prores = Picture { codec: Codec::ProRes422, ..take() };
+        let plan = Shrink { quality: Some(Quality::Low), ..Default::default() }.plan(prores, Quality::High, 194.0, None).unwrap();
+        assert_eq!(plan.codec, Codec::H264);
+        assert!(plan.video.is_some());
+        assert_eq!(plan.sound, None);
+        let plan = Shrink { quality: Some(Quality::Low), ..Default::default() }.plan(prores, Quality::High, 194.0, Some(2)).unwrap();
+        assert_eq!(plan.sound, Some(320_000));
+        // Only a smaller size, it's H.264 at High; not made smaller, it stays ProRes, whose size
+        // sets its rate.
+        let plan = Shrink { height: Some(720), ..Default::default() }.plan(prores, Quality::Low, 194.0, None).unwrap();
+        assert_eq!(plan.codec, Codec::H264);
+        let high = VideoSettings { codec: Codec::H264, ..Default::default() }.video_bit_rate(plan.width, 720, 60);
+        assert_eq!(plan.video, high.map(|b| b.min(17_000_000)));
+        let plan = Shrink::default().plan(prores, Quality::Low, 194.0, None).unwrap();
+        assert_eq!((plan.codec, plan.video), (Codec::ProRes422, None));
+    }
+
+    #[test]
+    fn under_a_size_fits_with_room_to_spare() {
+        for under in Shrink::UNDER {
+            let plan = Shrink { under: Some(under), ..Default::default() }.plan(take(), Quality::High, 194.0, Some(2)).unwrap();
+            assert_eq!(plan.codec, Codec::H264);
+            assert!(plan.fps <= 30);
+            let bytes = plan.bytes(194.0, 0.0).unwrap();
+            assert!(bytes <= under as f64 * UNDER_MARGIN + 1.0, "{under}: {bytes}");
+            assert!(plan.sound.is_some());
+        }
+        // Smaller sizes, smaller pictures.
+        let height = |under| Shrink { under: Some(under), ..Default::default() }.plan(take(), Quality::High, 194.0, Some(2)).unwrap().height;
+        assert!(height(50_000_000) >= height(25_000_000) && height(25_000_000) >= height(10_000_000));
+        assert_eq!(height(10_000_000), 360);
+        // A short clip keeps its size, at no more than High's rate.
+        let plan = Shrink { under: Some(50_000_000), ..Default::default() }.plan(take(), Quality::High, 10.0, Some(2)).unwrap();
+        assert_eq!(plan.height, 1964);
+        assert!(plan.video.unwrap() <= VideoSettings { codec: Codec::H264, ..Default::default() }.video_bit_rate(3024, 1964, 30).unwrap());
+    }
+
+    #[test]
+    fn too_long_to_fit_says_so() {
+        assert_eq!(Shrink { under: Some(10_000_000), ..Default::default() }.plan(take(), Quality::High, 3600.0, Some(2)), None);
+        assert_eq!(Shrink { under: Some(10_000_000), ..Default::default() }.plan(take(), Quality::High, 0.0, Some(2)), None);
+    }
 
     fn retina() -> Display {
         Display { id: 1, name: "Built-in".into(), width: 3024, height: 1964, refresh: 120.0, main: true, frame: [0.0, 0.0, 1512.0, 982.0] }

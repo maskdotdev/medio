@@ -1,9 +1,10 @@
-//! A take's trim as its page makes it: where it starts and ends, the parts cut out between, and
-//! the parts that play faster or slower. Nothing here touches a file. Save hands what's kept to
-//! the engine, which copies those parts into a new file without encoding them again, or encodes
-//! the take again where a part plays at another speed (`medio_screen::cut`).
+//! A take's trim as its page makes it: where it starts and ends, the parts cut out between, the
+//! parts that play faster or slower, and how much smaller its picture is made. Nothing here
+//! touches a file. Save hands what's kept to the engine, which copies those parts into a new
+//! file without encoding them again, or encodes the take again where a part plays at another
+//! speed or it's made smaller (`medio_screen::cut`).
 
-pub use medio_screen::Part;
+pub use medio_screen::{Part, Shrink};
 
 /// No part shorter than this is cut, and nothing shorter is kept: a slip of the pointer isn't an
 /// edit, and a take always has something in it.
@@ -13,9 +14,9 @@ pub const LEAST: f64 = 0.1;
 pub const SPEEDS: [f64; 6] = [0.5, 1.0, 1.5, 2.0, 4.0, 8.0];
 
 /// The trim: the take's `length`, where it starts and ends now, the parts cut out between, in
-/// order and apart, and the parts that play at another speed, in order and apart. A cut or a
-/// speed the ends have moved past stays, so moving an end back brings it back; only the part of
-/// it between the ends counts.
+/// order and apart, the parts that play at another speed, in order and apart, and how its
+/// picture is made smaller. A cut or a speed the ends have moved past stays, so moving an end
+/// back brings it back; only the part of it between the ends counts.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Edit {
     pub length: f64,
@@ -23,12 +24,13 @@ pub struct Edit {
     pub end: f64,
     pub cuts: Vec<(f64, f64)>,
     pub speeds: Vec<Part>,
+    pub shrink: Shrink,
 }
 
 impl Edit {
     pub fn new(length: f64) -> Edit {
         let length = if length.is_finite() { length.max(0.0) } else { 0.0 };
-        Edit { length, start: 0.0, end: length, cuts: Vec::new(), speeds: Vec::new() }
+        Edit { length, start: 0.0, end: length, cuts: Vec::new(), speeds: Vec::new(), shrink: Shrink::default() }
     }
 
     /// The parts kept, in order: from the start to the end, less the cuts.
@@ -64,7 +66,13 @@ impl Edit {
 
     /// Whether it's any different from the take as it is.
     pub fn changed(&self) -> bool {
-        self.start > 0.0 || self.end < self.length || self.cuts_shown().next().is_some() || self.retimed()
+        self.start > 0.0 || self.end < self.length || self.cuts_shown().next().is_some() || self.retimed() || !self.shrink.is_none()
+    }
+
+    /// Whether saving encodes the take again: a part kept plays at another speed, or it's made
+    /// smaller.
+    pub fn encodes(&self) -> bool {
+        self.retimed() || !self.shrink.is_none()
     }
 
     /// Whether a part kept plays at another speed, so saving encodes the take again.

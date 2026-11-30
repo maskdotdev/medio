@@ -964,11 +964,13 @@ impl Engine {
                     post.send(Msg::Trimming(id.clone(), p));
                 }
             };
-            let seconds = match medio_screen::cut(&from.path, &staged, &keep, how, tell) {
-                Ok(seconds) => seconds,
+            let made = match medio_screen::cut(&from.path, &staged, &keep, how, tell) {
+                Ok(made) => made,
                 Err(e) => {
                     stage.discard(&staged);
-                    let words = if keep.iter().any(medio_screen::Part::retimed) {
+                    let words = if !how.shrink.is_none() {
+                        "Medio couldn’t make a smaller file of the parts kept. Choose another size, or check that the disk has room, then try again."
+                    } else if keep.iter().any(medio_screen::Part::retimed) {
                         "Medio couldn’t make a new file with the parts kept at their speeds. Check that the disk has room, then try again."
                     } else {
                         "Medio couldn’t copy the parts kept into a new file. Check that the disk has room, then try again."
@@ -984,7 +986,11 @@ impl Engine {
                 }
             };
             output.mark(&draft);
-            let take = Recording { seconds, bytes: output.bytes().unwrap_or_default(), ..draft.clone() };
+            let mut take = Recording { seconds: made.seconds, bytes: output.bytes().unwrap_or_default(), ..draft.clone() };
+            // Encoded again, it's what the encoder made it: smaller, or in another codec.
+            if let Some(plan) = &made.plan {
+                take.encoded(plan);
+            }
             let Some(made) = output.publish(&draft.path, Some(&take)) else {
                 return post.send(failed(Failure { words: "Its new file was moved or deleted before Medio could add it to the Library.".into(), system: Some(draft.path.display().to_string()) }));
             };

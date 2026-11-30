@@ -583,6 +583,8 @@ fn main() {
             ("trim-tall", demo::scene_trim_tall),
             ("trim-marking", demo::scene_trim_marking),
             ("trim-speed", demo::scene_trim_speed),
+            ("trim-size", demo::scene_trim_size),
+            ("trim-under", demo::scene_trim_under),
             ("video-tall", demo::scene_video_tall),
             ("trim-audio", demo::scene_trim_audio),
             ("trim-saving", demo::scene_trim_saving),

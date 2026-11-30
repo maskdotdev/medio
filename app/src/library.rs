@@ -366,6 +366,33 @@ impl Recording {
         }
     }
 
+    /// Its picture, for planning how it's made smaller: what it spent a second on it is the
+    /// whole file's rate, near enough beside a picture's.
+    pub fn picture(&self) -> Option<medio_screen::Picture> {
+        let v = self.video.as_ref()?;
+        let rate = if self.seconds > 0.0 { self.bytes as f64 * 8.0 / self.seconds } else { 0.0 };
+        Some(medio_screen::Picture { width: v.width, height: v.height, fps: v.fps, codec: v.codec, rate })
+    }
+
+    /// How `seconds` of it are encoded again, made smaller as `shrink` says, at `quality` where
+    /// it doesn't say. None for a sound, or where it can't fit under the size asked for.
+    pub fn plan(&self, shrink: medio_screen::Shrink, quality: medio_screen::Quality, seconds: f64) -> Option<medio_screen::Plan> {
+        let picture = self.picture()?;
+        let channels = self.video.as_ref().filter(|v| v.sound).map(|_| 2);
+        shrink.plan(picture, quality, seconds, channels)
+    }
+
+    /// Its picture and sound, as `plan` encoded them again.
+    pub fn encoded(&mut self, plan: &medio_screen::Plan) {
+        if let Some(v) = &mut self.video {
+            (v.codec, v.width, v.height, v.fps) = (plan.codec, plan.width, plan.height, plan.fps);
+        }
+        if plan.sound.is_some() {
+            self.format = Format::Aac;
+            self.sample_rate = self.sample_rate.min(48_000.0);
+        }
+    }
+
     /// The waveform as 0..1 heights.
     pub fn levels(&self) -> Vec<f32> {
         self.wave.iter().map(|&v| v as f32 / 255.0).collect()

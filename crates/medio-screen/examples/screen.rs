@@ -4,7 +4,7 @@
 //! cargo run -p medio-screen --example screen -- displays
 //! cargo run -p medio-screen --example screen -- apps
 //! cargo run -p medio-screen --example screen -- record 5 /tmp/take.mp4 [h264|hevc|prores|proreshq] [fps] [720|1080|native] [area|app:BUNDLE_ID]
-//! cargo run -p medio-screen --example screen -- cut /tmp/take.mp4 /tmp/cut.mp4 1.5-4,6-8.25x4 [fps]
+//! cargo run -p medio-screen --example screen -- cut /tmp/take.mp4 /tmp/cut.mp4 1.5-4,6-8.25x4 [fps] [720p|low|25mb]
 //! cargo run -p medio-screen --example screen -- shot [width] [/tmp/shot.ppm]
 //! ```
 //! A part ending `xRATE` plays at that speed: `x4` four times as fast, `x0.5` half as fast.
@@ -86,11 +86,26 @@ fn main() {
                     medio_screen::Part { start: a.parse().unwrap(), end: b.parse().unwrap(), rate }
                 })
                 .collect();
-            let how = medio_screen::Reencode { fps: args.get(4).and_then(|f| f.parse().ok()), ..Default::default() };
+            // Smaller as 720p, low (or medium, high) or 25mb.
+            let mut shrink = medio_screen::Shrink::default();
+            for word in args.iter().skip(5).map(|w| w.to_ascii_lowercase()) {
+                match word.as_str() {
+                    "high" => shrink.quality = Some(medio_screen::Quality::High),
+                    "medium" => shrink.quality = Some(medio_screen::Quality::Medium),
+                    "low" => shrink.quality = Some(medio_screen::Quality::Low),
+                    w if w.ends_with('p') => shrink.height = w.trim_end_matches('p').parse().ok(),
+                    w if w.ends_with("mb") => shrink.under = w.trim_end_matches("mb").parse::<u64>().ok().map(|m| m * 1_000_000),
+                    w => eprintln!("ignoring {w}"),
+                }
+            }
+            let how = medio_screen::Reencode { fps: args.get(4).and_then(|f| f.parse().ok()), shrink, ..Default::default() };
             let _ = std::fs::remove_file(&to);
             let started = std::time::Instant::now();
             match medio_screen::cut(&from, &to, &parts, how, |p| println!("{:.0}%", p * 100.0)) {
-                Ok(seconds) => println!("cut to {} · {seconds:.3}s · {} bytes in {:.2}s", to.display(), std::fs::metadata(&to).map_or(0, |m| m.len()), started.elapsed().as_secs_f64()),
+                Ok(made) => println!(
+                    "cut to {} · {:.3}s · {} bytes in {:.2}s · {:?}",
+                    to.display(), made.seconds, std::fs::metadata(&to).map_or(0, |m| m.len()), started.elapsed().as_secs_f64(), made.plan
+                ),
                 Err(e) => println!("failed: {e}"),
             }
         }
@@ -116,7 +131,7 @@ fn main() {
                 }
             }
         }
-        _ => eprintln!("usage: screen displays | record SECONDS PATH [codec] [fps] [res] [area|app:BUNDLE_ID] | cut FROM TO START-END[xRATE],... [fps] | shot [width] [path.ppm]"),
+        _ => eprintln!("usage: screen displays | record SECONDS PATH [codec] [fps] [res] [area|app:BUNDLE_ID] | cut FROM TO START-END[xRATE],... [fps] [720p|low|25mb] | shot [width] [path.ppm]"),
     }
 }
 

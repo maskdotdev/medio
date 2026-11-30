@@ -4709,6 +4709,18 @@ impl State {
         trim.step(|e| e.set_speed(a, b, rate))
     }
 
+    /// Size's menu: the take made smaller as `shrink` says, and whether it changed.
+    pub fn trim_shrink(&mut self, shrink: medio_screen::Shrink) -> bool {
+        let Some(trim) = self.trim.as_mut().filter(|t| t.saving.is_none()) else { return false };
+        trim.step(|e| std::mem::replace(&mut e.shrink, shrink) != shrink)
+    }
+
+    /// How the take being trimmed is encoded again where it's made smaller, at the quality
+    /// recordings are made at where Size doesn't say.
+    pub fn trim_plan(&self, r: &Recording, edit: &crate::trim::Edit) -> Option<medio_screen::Plan> {
+        r.plan(edit.shrink, self.prefs.video.quality, edit.kept())
+    }
+
     /// [ and ]: the part chosen, or the whole take where none is, a speed slower or faster, as
     /// Speed's menu lists them. Whether it changed.
     pub fn trim_speed_step(&mut self, by: i32) -> bool {
@@ -4858,8 +4870,8 @@ impl State {
         }
         if !self.demo {
             // A part at another speed is encoded at the take's own frame rate, and at the
-            // quality recordings are made at now.
-            let how = medio_screen::Reencode { fps: from.video.as_ref().map(|v| v.fps), quality: self.prefs.video.quality };
+            // quality recordings are made at now; one made smaller, as Size says.
+            let how = medio_screen::Reencode { fps: from.video.as_ref().map(|v| v.fps), quality: self.prefs.video.quality, shrink: edit.shrink };
             self.engine.trim(from, draft, edit.pieces(), how, replace);
         }
     }
@@ -4876,6 +4888,11 @@ impl State {
         while self.library.iter().any(|r| r.id == format!("{now}-{len}")) {
             now += 1;
         }
+        // Made smaller, it's listed as it will be until the engine says how it was.
+        let mut from = from.clone();
+        if let Some(plan) = self.trim_plan(&from, edit).filter(|_| !edit.shrink.is_none()) {
+            from.encoded(&plan);
+        }
         Recording {
             id: format!("{now}-{len}"),
             title: if replace { from.title.clone() } else { crate::trim::title(&from.title) },
@@ -4889,7 +4906,7 @@ impl State {
             may_not_play: false,
             renamed: 0,
             gone: None,
-            ..from.clone()
+            ..from
         }
     }
 

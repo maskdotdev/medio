@@ -1,7 +1,7 @@
 //! One take: its picture or waveform to scrub, transport, the file's facts and actions.
 
 use super::wave::Wave;
-use super::{EditingField, BACK, COPY, FORWARD, Look, MOVIE, PAUSE, PENCIL, PLAY, REMOVE, REVEAL, SCISSORS, SPEED, TRASH};
+use super::{EditingField, BACK, COPY, FORWARD, Look, MOVIE, PAUSE, PENCIL, PLAY, REMOVE, REVEAL, SCISSORS, SHRINK, SPEED, TRASH};
 use crate::format;
 use crate::library::{Gone, Recording};
 use crate::state::{RenameAt, State};
@@ -60,6 +60,11 @@ const SIDE_LEAST: f32 = 300.0;
 const SIDE_INNER: f32 = 480.0;
 /// What trimming adds under the transport: its row of buttons, 24 pt, and the gap over it.
 const TRIM_ROOM: f32 = 24.0 + 10.0;
+/// What trimming's second row adds, where its buttons don't fit one: Cancel, Replace and Save
+/// under the rest, 24 pt and 8 over them. The picture gives it.
+const TRIM_SPLIT_ROOM: f32 = 24.0 + 8.0;
+/// The least the status between trimming's buttons has in one row, before they take two.
+const TRIM_STATUS_LEAST: f32 = 160.0;
 /// Trim's frame and handles, as QuickTime Player's.
 const TRIM_YELLOW: (u8, u8, u8) = (0xf6, 0xc3, 0x1c);
 /// A handle's width, inside the frame at each end.
@@ -804,9 +809,18 @@ pub fn view(s: &State, r: &Recording, l: &Look, handed: bool, cx: &mut Cx<State>
     // Said for the keyboard: focus handed back to File Info goes there only while it shows.
     s.facts_folded.set(folded);
     let levels: Arc<[f32]> = r.levels().into();
+    // Trimming's buttons in two rows where they don't fit one across the player: chosen from the
+    // player's width, once the facts have chosen their place, and never choosing it, so it never
+    // flips. The picture, or the waveform under a toast, gives the second row its room.
+    let inner = width - 40.0 - if side { SIDE_W + SIDE_GAP } else { 0.0 };
+    let split = trim.is_some() && inner < trim_row_need(r, l);
+    let tall = if split { (tall - TRIM_SPLIT_ROOM).max(PICTURE_LEAST.min(tall)) } else { tall };
     let (h, sound) = match (&r.video, page_h) {
         (Some(v), _) => (if folded && s.facts_open { STRIP_H_OPEN } else { STRIP_H }, v.sound),
-        (None, Some(p)) if toast > 0.0 => ((p - toast_h - notes_h - trim_room - AUDIO_ROOM + back).clamp(WAVE_MIN, WAVE_H).floor(), true),
+        (None, Some(p)) if toast > 0.0 => {
+            let split_room = if split { TRIM_SPLIT_ROOM } else { 0.0 };
+            ((p - toast_h - notes_h - trim_room - split_room - AUDIO_ROOM + back).clamp(WAVE_MIN, WAVE_H).floor(), true)
+        }
         (None, _) => (WAVE_H, true),
     };
     let wave = if sound {
@@ -865,7 +879,7 @@ pub fn view(s: &State, r: &Recording, l: &Look, handed: bool, cx: &mut Cx<State>
     if r.is_video() {
         player = player.child(picture(s, r, l, tall).mb(6.0));
     }
-    let player = player.child(scrubber).child(times).child(transport).children(trim.map(|t| trim_actions(l, t)));
+    let player = player.child(scrubber).child(times).child(transport).children(trim.map(|t| trim_actions(s, r, l, t, split)));
     let reveal = match reach {
         Some(reach) => el().pin(Some(0.0), Some(reach - 1.0), None, None),
         None => el().pin(Some(0.0), None, None, Some(0.0)),
@@ -1082,9 +1096,25 @@ pub fn speed_label(rate: f64) -> String {
     if rate.fract() == 0.0 { format!("{}×", rate as i64) } else { format!("{rate}×") }
 }
 
-/// Trimming, under the transport: Cut and Speed for the part chosen, what to do, and Cancel,
-/// Replace and Save as New Take, the default, as Return presses it. Saving, how far it is.
-fn trim_actions(l: &Look, t: &crate::trim::Trim) -> El {
+/// How wide trimming's row is in one line at its widest: its buttons with their longest labels,
+/// the gaps between them, and the least the status between has. Measured, so it's known before
+/// the row is laid out.
+fn trim_row_need(r: &Recording, l: &Look) -> f32 {
+    let k = &l.k;
+    let m = k.metrics.button.unwrap_or_else(|| rune_kit::ButtonMetrics::kit(k)).get(ControlSize::Regular);
+    let wide = |label: &str| rune::text::measure(label, &[], k.ty.ui_medium, None).0.ceil();
+    let button = |label: &str, icon: bool| 2.0 * m.padding_x + if icon { m.icon + 6.0 } else { 0.0 } + wide(label);
+    let mut buttons = vec![button("Cut…", true), button("Speed", true), button("Cancel", false), button("Replace", false), button("Save as New Take", false)];
+    if r.is_video() {
+        buttons.push(button(&size_labels().into_iter().max_by(|a, b| wide(a).total_cmp(&wide(b))).unwrap_or_default(), true));
+    }
+    buttons.iter().sum::<f32>() + 8.0 * buttons.len() as f32 + TRIM_STATUS_LEAST
+}
+
+/// Trimming, under the transport: Cut and Speed for the part chosen, Size for a movie, what to
+/// do, and Cancel, Replace and Save as New Take, the default, as Return presses it. Saving, how
+/// far it is. `split`: the last three in a row of their own, trailing, under the rest.
+fn trim_actions(s: &State, r: &Recording, l: &Look, t: &crate::trim::Trim, split: bool) -> El {
     let k = &l.k;
     let changed = t.edit.changed();
     let saving = t.saving;
@@ -1119,15 +1149,23 @@ fn trim_actions(l: &Look, t: &crate::trim::Trim) -> El {
             };
             row().min_w(0.0).shrink().child(text(said).font(l.tnum(12.0, 500.0)).color(k.c.text_muted).truncate())
         }
-        // At another speed somewhere, it says how long the take will play.
-        (None, None) if t.edit.retimed() => {
-            row().min_w(0.0).shrink().child(text(format!("Plays in {}", format::clock(t.edit.kept()))).font(l.tnum(12.0, 500.0)).color(k.c.text_muted).truncate())
+        // At another speed somewhere, it says how long the take will play; made smaller, what
+        // it's made.
+        (None, None) if t.edit.encodes() => {
+            let mut said = Vec::new();
+            if t.edit.retimed() {
+                said.push(format!("Plays in {}", format::clock(t.edit.kept())));
+            }
+            if !t.edit.shrink.is_none() {
+                said.push(shrunk(s, r, t));
+            }
+            let said = said.join(" · ");
+            row().min_w(0.0).shrink().role("status").help(said.clone()).child(text(said).font(l.tnum(12.0, 500.0)).color(k.c.text_muted).truncate())
         }
         (None, None) => row().min_w(0.0).shrink().child(text("Drag an end, or press X to mark a part").font(k.ty.small).color(k.c.text_faint).truncate()),
     };
     let busy = saving.is_some();
-    row()
-        .key("trim-actions")
+    let tools = row()
         .w_full()
         .gap(8.0)
         .center_y()
@@ -1152,24 +1190,28 @@ fn trim_actions(l: &Look, t: &crate::trim::Trim) -> El {
                 .key("trim-cut")
         })
         .child(speed_button(l, t))
-        .child(status.grow(1.0))
-        .child(button("Cancel", ButtonVariant::Ghost, "Leave it as it was (Esc)").disabled(busy).on_press_tx(|s: &mut State, tx| s.cancel_trim(tx)).build(k).press_on_return().key("trim-cancel"))
-        .child(
-            button("Replace", ButtonVariant::Neutral, "Save the trimmed take in this one’s place: this one goes to the Trash, and ⌘Z brings it back")
-                .disabled(busy || !changed)
-                .on_press(|s: &mut State| s.save_trim(true))
-                .build(k)
-                .press_on_return()
-                .key("trim-replace"),
-        )
-        .child(
-            button("Save as New Take", ButtonVariant::Submit, "Save the trimmed take as a new one, beside this one (Return)")
-                .disabled(busy || !changed)
-                .on_press(|s: &mut State| s.save_trim(false))
-                .build(k)
-                .press_on_return()
-                .key("trim-save"),
-        )
+        .children(size_button(s, r, l, t))
+        .child(status.grow(1.0));
+    let actions = [
+        button("Cancel", ButtonVariant::Ghost, "Leave it as it was (Esc)").disabled(busy).on_press_tx(|s: &mut State, tx| s.cancel_trim(tx)).build(k).press_on_return().key("trim-cancel"),
+        button("Replace", ButtonVariant::Neutral, "Save the trimmed take in this one’s place: this one goes to the Trash, and ⌘Z brings it back")
+            .disabled(busy || !changed)
+            .on_press(|s: &mut State| s.save_trim(true))
+            .build(k)
+            .press_on_return()
+            .key("trim-replace"),
+        button("Save as New Take", ButtonVariant::Submit, "Save the trimmed take as a new one, beside this one (Return)")
+            .disabled(busy || !changed)
+            .on_press(|s: &mut State| s.save_trim(false))
+            .build(k)
+            .press_on_return()
+            .key("trim-save"),
+    ];
+    if split {
+        col().key("trim-actions").w_full().gap(8.0).child(tools).child(row().w_full().gap(8.0).center_y().justify_end().children(actions))
+    } else {
+        tools.key("trim-actions").children(actions)
+    }
 }
 
 /// Speed, beside Cut: a menu of speeds for the part chosen, or for the whole take where none is,
@@ -1206,6 +1248,117 @@ fn speed_button(l: &Look, t: &crate::trim::Trim) -> El {
         .build(k)
         .press_on_return()
         .key("trim-speed")
+}
+
+/// "Up to 22 MB", "H.264 · up to …" where the codec changes, or made to fit under a size, what
+/// Medio chose, "1306 × 720 · 30 fps": what a take made smaller is made, beside Size, which says
+/// what's chosen.
+fn shrunk(s: &State, r: &Recording, t: &crate::trim::Trim) -> String {
+    let shrink = t.edit.shrink;
+    let Some(plan) = s.trim_plan(r, &t.edit) else {
+        return match shrink.under {
+            Some(b) => format!("Too long to fit under {}", format::estimate(b)),
+            None => String::new(),
+        };
+    };
+    match shrink.under {
+        Some(_) => format!("{} × {} · {} fps", plan.width, plan.height, plan.fps),
+        None => {
+            let codec = r.video.as_ref().filter(|v| v.codec != plan.codec).map_or_else(String::new, |_| format!("{} · ", plan.codec.label()));
+            // The sound kept as it is: PCM beside ProRes, else AAC as Medio records it.
+            let sound = match r.video.as_ref() {
+                Some(v) if !v.sound => 0.0,
+                _ if r.format == medio_tap::Format::Wav => r.sample_rate * 24.0 * 2.0,
+                _ => 256_000.0,
+            };
+            match plan.bytes(t.edit.kept(), sound) {
+                Some(b) if codec.is_empty() => format!("Up to {}", format::estimate(b as u64)),
+                Some(b) => format!("{codec}up to {}", format::estimate(b as u64)),
+                None => format!("{codec}{} × {}", plan.width, plan.height),
+            }
+        }
+    }
+}
+
+/// Size's label: what's chosen, as "720p · Low", "Low Quality" or "Under 25 MB".
+fn size_label(shrink: medio_screen::Shrink) -> String {
+    match (shrink.under, shrink.height, shrink.quality) {
+        (Some(b), _, _) => format!("Under {}", format::estimate(b)),
+        (None, Some(h), Some(q)) => format!("{h}p · {}", q.label()),
+        (None, Some(h), None) => format!("{h}p"),
+        (None, None, Some(q)) => format!("{} Quality", q.label()),
+        (None, None, None) => "Size".to_owned(),
+    }
+}
+
+/// Every label Size can have, to make room for its longest.
+fn size_labels() -> Vec<String> {
+    use medio_screen::Shrink;
+    let heights = Shrink::HEIGHTS.into_iter().map(Some).chain([None]);
+    let mut all: Vec<String> = heights.flat_map(|height| Shrink::QUALITIES.into_iter().map(Some).chain([None]).map(move |quality| size_label(Shrink { height, quality, under: None }))).collect();
+    all.extend(Shrink::UNDER.map(|b| size_label(Shrink { under: Some(b), ..Shrink::default() })));
+    all
+}
+
+/// Size, beside Speed, for a movie: its picture made smaller in one of three ways, each checked
+/// where it's chosen. A smaller resolution, its shape kept; less detail; or a file to fit under a
+/// size, which Medio fits by choosing both, and which a take too long for it, or already under
+/// it, can't be given. Its label says what's chosen.
+fn size_button(s: &State, r: &Recording, l: &Look, t: &crate::trim::Trim) -> Option<El> {
+    use medio_screen::{Quality, Shrink};
+    let k = &l.k;
+    let v = r.video.as_ref()?;
+    let shrink = t.edit.shrink;
+    let quality = s.prefs.video.quality;
+    let kept = t.edit.kept();
+    let size_at = |height: Option<u32>| r.plan(Shrink { height, ..Shrink::default() }, quality, kept).map(|p| (p.width, p.height));
+    let mut menu = PopupMenu::new().item(
+        PopupItem::new("size:full", format!("Full Size · {} × {}", v.width, v.height)).checked(shrink.height.is_none() && shrink.under.is_none()),
+    );
+    for h in Shrink::HEIGHTS.into_iter().filter(|&h| h < v.height) {
+        let Some((w, h)) = size_at(Some(h)) else { continue };
+        menu = menu.item(PopupItem::new(format!("size:{h}"), format!("{h}p · {w} × {h}")).checked(shrink.height == Some(h)));
+    }
+    let named = |q: Quality| size_label(Shrink { quality: Some(q), ..Shrink::default() });
+    menu = menu
+        .separator()
+        .item(PopupItem::new("quality:as", "Quality as Recorded").checked(shrink.quality.is_none() && shrink.under.is_none()))
+        .items(Shrink::QUALITIES.map(|q| PopupItem::new(format!("quality:{}", q.label()), named(q)).checked(shrink.quality == Some(q))))
+        .separator();
+    // What the parts kept take now, near enough: the take's rate for as long as they play.
+    let now = if r.seconds > 0.0 { r.bytes as f64 / r.seconds * kept } else { 0.0 };
+    for b in Shrink::UNDER {
+        let fits = r.plan(Shrink { under: Some(b), ..Shrink::default() }, quality, kept).is_some();
+        let title = match (fits, now > b as f64) {
+            (false, _) => format!("Fit Under {} · too long", format::estimate(b)),
+            (true, false) => format!("Fit Under {} · already under", format::estimate(b)),
+            (true, true) => format!("Fit Under {}", format::estimate(b)),
+        };
+        menu = menu.item(PopupItem::new(format!("under:{b}"), title).checked(shrink.under == Some(b)).enabled(fits && (now > b as f64 || shrink.under == Some(b))));
+    }
+    let button = Button::new(size_label(shrink))
+        .variant(ButtonVariant::Neutral)
+        .control_size(ControlSize::Regular)
+        .help("Make the saved take smaller: a smaller picture, less detail, or a file that fits under a size".to_owned())
+        .icon(&SHRINK)
+        .disabled(t.saving.is_some() || t.marking.is_some())
+        .on_press_tx(move |_: &mut State, tx| {
+            tx.popup_menu(menu.clone(), "trim-size", move |s: &mut State, picked, _| {
+                let Some((kind, value)) = picked.and_then(|p| p.split_once(':')) else { return };
+                let mut next = s.trim.as_ref().map(|t| t.edit.shrink).unwrap_or_default();
+                match kind {
+                    "size" => (next.height, next.under) = (value.parse().ok(), None),
+                    "quality" => (next.quality, next.under) = (Quality::ALL.into_iter().find(|q| q.label() == value), None),
+                    "under" => next = Shrink { under: value.parse().ok(), ..Shrink::default() },
+                    _ => return,
+                }
+                s.trim_shrink(next);
+            });
+        })
+        .build(k)
+        .press_on_return()
+        .key("trim-size");
+    Some(button)
 }
 
 /// Move Again, in the staged note: the take moved out to the folder it was saved to. Return

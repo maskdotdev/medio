@@ -329,6 +329,27 @@ pub fn scene_trim_speed(s: &mut State) {
     });
 }
 
+/// A trim made smaller: a part cut, the picture at 720p and Low quality, the Size button and the
+/// status saying so.
+pub fn scene_trim_size(s: &mut State) {
+    trimming(s, "demo-8", 100.0, |t| {
+        t.edit.set_start(12.0);
+        t.edit.set_end(181.5);
+        t.edit.cut(58.0, 84.0);
+        t.edit.shrink = crate::trim::Shrink { height: Some(720), quality: Some(medio_screen::Quality::Low), under: None };
+    });
+}
+
+/// A trim made to fit under 25 MB, a part sped up: the picture smaller and at 30 fps.
+pub fn scene_trim_under(s: &mut State) {
+    trimming(s, "demo-8", 100.0, |t| {
+        t.edit.set_start(12.0);
+        t.edit.set_end(181.5);
+        t.edit.set_speed(30.0, 58.0, 4.0);
+        t.edit.shrink = crate::trim::Shrink { under: Some(25_000_000), ..Default::default() };
+    });
+}
+
 /// A tall recording, of a window narrower than it's high, being trimmed: where the window is
 /// wide, its facts go beside the player and the picture takes the height they'd take under it.
 pub fn scene_trim_tall(s: &mut State) {
