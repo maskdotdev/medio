@@ -8,15 +8,18 @@
 //!
 //! A part at another speed can't be copied, so a take with one is read and encoded again, whole:
 //! the picture in the codec, size and frame rate it has, the sound in its own format (AAC,
-//! Apple Lossless or PCM), and at its own pitch at any speed.
+//! Apple Lossless or PCM), and at its own pitch at any speed. A WAV is written by Audio Toolbox,
+//! as the recorder writes one: AVAssetWriter won't write a WAV of float samples, which Medio
+//! records.
 //!
 //! A take made smaller is encoded again the same way, its picture scaled down or at less detail
 //! as [`Shrink`] plans. One made to fit under a size that comes out over it is made again, at a
 //! rate as much lower. A sound made smaller is written as Apple Lossless or AAC, and at a lower
 //! sample rate where it's asked for.
 
+use std::mem::size_of;
 use std::path::Path;
-use std::ptr::NonNull;
+use std::ptr::{self, NonNull};
 use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
@@ -33,11 +36,16 @@ use objc2_av_foundation::{
     AVMutableComposition, AVMutableVideoComposition, AVURLAsset, AVVideoColorPrimaries_ITU_R_709_2,
     AVVideoTransferFunction_ITU_R_709_2, AVVideoYCbCrMatrix_ITU_R_709_2,
 };
-use objc2_core_audio_types::{
-    AudioStreamBasicDescription, kAudioFormatAppleLossless, kAudioFormatFlagIsFloat, kAudioFormatLinearPCM,
-    kAudioFormatMPEG4AAC,
+use objc2_audio_toolbox::{
+    ExtAudioFileCreateWithURL, ExtAudioFileDispose, ExtAudioFileRef, ExtAudioFileSetProperty, ExtAudioFileWrite,
+    kAudioFileWAVEType, kExtAudioFileProperty_ClientDataFormat,
 };
-use objc2_core_foundation::{CFRetained, CFString};
+use objc2_core_audio_types::{
+    AudioBuffer, AudioBufferList, AudioStreamBasicDescription, kAudioFormatAppleLossless, kAudioFormatFlagIsFloat,
+    kAudioFormatFlagIsPacked, kAudioFormatFlagIsSignedInteger, kAudioFormatFlagsNativeFloatPacked,
+    kAudioFormatLinearPCM, kAudioFormatMPEG4AAC,
+};
+use objc2_core_foundation::{CFRetained, CFString, CFURL};
 use objc2_core_media::{
     CMAudioFormatDescriptionGetStreamBasicDescription, CMFormatDescription, CMTime, CMTimeRange,
     kCMPersistentTrackID_Invalid,
@@ -83,6 +91,10 @@ pub fn cut(from: &Path, to: &Path, parts: &[Part], how: Reencode, mut progress: 
     if to.exists() {
         return Err(Error::new(ACTION, "a file is already where it was to go"));
     }
+    let wave = to.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav"));
+    if wave && !how.shrink.is_none() {
+        return Err(Error::new(ACTION, "a WAV keeps every sample: a sound made smaller is saved as .m4a"));
+    }
     let (source, dest) = (url(from)?, url(to)?);
     // SAFETY: no options; the asset is read only through AVFoundation's own calls, which wait for it.
     let asset: Retained<AVAsset> = Retained::into_super(unsafe { AVURLAsset::URLAssetWithURL_options(&source, None) });
@@ -108,6 +120,8 @@ pub fn cut(from: &Path, to: &Path, parts: &[Part], how: Reencode, mut progress: 
     let plan = loop {
         let made = if copied {
             copy(&composition, &dest, kind, &mut progress).map(|()| None)
+        } else if wave {
+            wav(&asset, &composition, to, at, &mut progress).map(|()| None)
         } else {
             encode(&asset, &composition, &dest, kind, at, asked, &mut progress)
         };
@@ -273,26 +287,12 @@ fn encode(
             (None, Some(Sound::Lossless)) => Some(Written::Lossless),
             (None, None) => None,
         };
-        let rate = if format.mSampleRate.is_finite() && format.mSampleRate >= 8_000.0 { format.mSampleRate } else { 48_000.0 };
         let top = how.shrink.rate.filter(|_| planned.is_none()).map_or(f64::INFINITY, f64::from);
         // At most the rate asked for, and AAC's highest; the sound is read at the rate it's
         // written.
-        let rate = if matches!(to, Some(Written::Aac(_))) { rate.min(top).min(48_000.0) } else { rate.min(top) };
-        let pcm = settings(|set| {
-            set("AVFormatIDKey", &integer(kAudioFormatLinearPCM as i64));
-            set("AVSampleRateKey", &number(rate));
-            set("AVNumberOfChannelsKey", &integer(channels));
-            set("AVLinearPCMBitDepthKey", &integer(32));
-            set("AVLinearPCMIsFloatKey", &NSNumber::numberWithBool(true));
-            set("AVLinearPCMIsBigEndianKey", &NSNumber::numberWithBool(false));
-            set("AVLinearPCMIsNonInterleaved", &NSNumber::numberWithBool(false));
-        });
-        let output = unsafe { AVAssetReaderAudioMixOutput::assetReaderAudioMixOutputWithAudioTracks_audioSettings(&sounds, Some(&pcm)) };
-        unsafe {
-            // Spectral keeps the pitch at every speed a part can have; it's the one meant for this.
-            output.setAudioTimePitchAlgorithm(key(AVAudioTimePitchAlgorithmSpectral, "Spectral")?);
-            output.setAlwaysCopiesSampleData(false);
-        }
+        let rate = own_rate(&format).min(top);
+        let rate = if matches!(to, Some(Written::Aac(_))) { rate.min(48_000.0) } else { rate };
+        let output = sound_output(&sounds, rate, channels as u32)?;
         let out = sound_settings(&format, rate, channels, unsafe { track.estimatedDataRate() }, to);
         if !unsafe { writer.canApplyOutputSettings_forMediaType(Some(&out), audio_type) } {
             return Err(Error::new(ACTION, "the sound’s format can’t be written again"));
@@ -407,6 +407,178 @@ fn lane(
     Ok(Lane { output, input, reached: 0.0, done: false })
 }
 
+/// Reads the composition's sound, its parts at their speeds, into a WAV at `to` in the PCM
+/// `source` has. Audio Toolbox writes it, as the recorder does: AVAssetWriter won't write a WAV
+/// of float samples. `ticks` is how long the composition plays.
+#[allow(deprecated)]
+fn wav(source: &AVAsset, composition: &AVMutableComposition, to: &Path, ticks: i64, progress: &mut impl FnMut(f32)) -> Result<()> {
+    let audio_type = key(unsafe { AVMediaTypeAudio }, "audio")?;
+    let sounds = tracks(&*unsafe { composition.tracksWithMediaType(audio_type) });
+    let track = unsafe { source.tracksWithMediaType(audio_type) }
+        .firstObject()
+        .filter(|_| !sounds.is_empty())
+        .ok_or(Error::new(ACTION, "it has no sound to keep"))?;
+    let format = stream(&track).ok_or(Error::new(ACTION, "the sound’s format can’t be read"))?;
+    let (rate, channels) = (own_rate(&format), format.mChannelsPerFrame.clamp(1, 2));
+    let reader = unsafe { AVAssetReader::assetReaderWithAsset_error(composition) }
+        .map_err(|e| Error::new(ACTION, e.localizedDescription().to_string()))?;
+    let output = sound_output(&sounds, rate, channels)?;
+    if !unsafe { reader.canAddOutput(&output) } {
+        return Err(Error::new(ACTION, "the sound can’t be read"));
+    }
+    unsafe { reader.addOutput(&output) };
+    let mut file = Wav::create(to, &format, rate, channels)?;
+    unsafe { reader.setTimeRange(CMTimeRange { start: time(0), duration: time(ticks) }) };
+    if !unsafe { reader.startReading() } {
+        return Err(Error::new(ACTION, said(unsafe { reader.error() }).unwrap_or_else(|| "macOS can’t read it".into())));
+    }
+    // The frames the parts play for: keeping the pitch at another speed rings on a little past
+    // them, and the file ends where they do.
+    let whole = (ticks as f64 / TICKS as f64 * rate).round() as usize;
+    let (mut written, mut told, mut samples) = (0usize, -1.0f32, Vec::<f32>::new());
+    while written < whole {
+        let Some(sample) = (unsafe { output.copyNextSampleBuffer() }) else {
+            if unsafe { reader.status() } == AVAssetReaderStatus::Failed {
+                return Err(Error::new(ACTION, said(unsafe { reader.error() }).unwrap_or_else(|| "macOS couldn’t read it".into())));
+            }
+            break;
+        };
+        let Some(data) = (unsafe { sample.data_buffer() }) else { continue };
+        // Interleaved float, as the output was asked for.
+        let frame = 4 * channels as usize;
+        let frames = (unsafe { data.data_length() } / frame).min(whole - written);
+        if frames == 0 {
+            continue;
+        }
+        samples.resize(frames * channels as usize, 0.0);
+        if unsafe { data.copy_data_bytes(0, frames * frame, NonNull::from(samples.as_mut_slice()).cast()) } != 0 {
+            unsafe { reader.cancelReading() };
+            return Err(Error::new(ACTION, "macOS couldn’t read the sound"));
+        }
+        if let Err(e) = file.write(&mut samples, channels) {
+            unsafe { reader.cancelReading() };
+            return Err(e);
+        }
+        written += frames;
+        let now = written as f32 / whole.max(1) as f32;
+        if now > told + 0.002 {
+            told = now;
+            progress(now);
+        }
+    }
+    // What rings on past the end is left unread.
+    unsafe { reader.cancelReading() };
+    file.close()
+}
+
+/// Reads the composition's `sounds` as interleaved float at `rate`, mixed to `channels`, each
+/// part at its speed and its own pitch.
+fn sound_output(sounds: &NSArray<AVAssetTrack>, rate: f64, channels: u32) -> Result<Retained<AVAssetReaderAudioMixOutput>> {
+    let pcm = settings(|set| {
+        set("AVFormatIDKey", &integer(kAudioFormatLinearPCM as i64));
+        set("AVSampleRateKey", &number(rate));
+        set("AVNumberOfChannelsKey", &integer(channels as i64));
+        set("AVLinearPCMBitDepthKey", &integer(32));
+        set("AVLinearPCMIsFloatKey", &NSNumber::numberWithBool(true));
+        set("AVLinearPCMIsBigEndianKey", &NSNumber::numberWithBool(false));
+        set("AVLinearPCMIsNonInterleaved", &NSNumber::numberWithBool(false));
+    });
+    let output = unsafe { AVAssetReaderAudioMixOutput::assetReaderAudioMixOutputWithAudioTracks_audioSettings(sounds, Some(&pcm)) };
+    unsafe {
+        // Spectral keeps the pitch at every speed a part can have; it's the one meant for this.
+        output.setAudioTimePitchAlgorithm(key(AVAudioTimePitchAlgorithmSpectral, "Spectral")?);
+        output.setAlwaysCopiesSampleData(false);
+    }
+    Ok(output)
+}
+
+/// A WAV file Audio Toolbox writes, fed interleaved float.
+struct Wav(ExtAudioFileRef);
+
+impl Wav {
+    /// A new file at `path`, never over one already there, holding the PCM `format` has at `rate`
+    /// with `channels`.
+    fn create(path: &Path, format: &AudioStreamBasicDescription, rate: f64, channels: u32) -> Result<Self> {
+        let (bits, float) = pcm_depth(format);
+        let bytes = bits / 8 * channels;
+        let kind = if float { kAudioFormatFlagIsFloat } else { kAudioFormatFlagIsSignedInteger };
+        let mut held = AudioStreamBasicDescription {
+            mSampleRate: rate,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kind | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: bytes,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: bytes,
+            mChannelsPerFrame: channels,
+            mBitsPerChannel: bits,
+            mReserved: 0,
+        };
+        let url = url(path)?;
+        // SAFETY: NSURL and CFURL are toll-free bridged.
+        let url = unsafe { &*(&*url as *const NSURL as *const CFURL) };
+        let mut file: ExtAudioFileRef = ptr::null_mut();
+        // No EraseFile: a file already at `path` makes this fail, never lost to it.
+        let status = unsafe {
+            ExtAudioFileCreateWithURL(url, kAudioFileWAVEType, NonNull::from(&mut held), ptr::null(), 0, NonNull::from(&mut file))
+        };
+        if status != 0 || file.is_null() {
+            return Err(Error::new(ACTION, format!("macOS couldn’t make the WAV file (error {status})")));
+        }
+        let wav = Wav(file);
+        let bytes = 4 * channels;
+        let mut fed = AudioStreamBasicDescription {
+            mSampleRate: rate,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagsNativeFloatPacked,
+            mBytesPerPacket: bytes,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: bytes,
+            mChannelsPerFrame: channels,
+            mBitsPerChannel: 32,
+            mReserved: 0,
+        };
+        let size = size_of::<AudioStreamBasicDescription>() as u32;
+        let status = unsafe { ExtAudioFileSetProperty(wav.0, kExtAudioFileProperty_ClientDataFormat, size, NonNull::from(&mut fed).cast()) };
+        if status != 0 {
+            return Err(Error::new(ACTION, format!("macOS can’t write this sound as WAV (error {status})")));
+        }
+        Ok(wav)
+    }
+
+    /// Writes interleaved float, `channels` to a frame.
+    fn write(&mut self, samples: &mut [f32], channels: u32) -> Result<()> {
+        let frames = samples.len() / channels as usize;
+        if frames == 0 {
+            return Ok(());
+        }
+        let mut list = AudioBufferList {
+            mNumberBuffers: 1,
+            mBuffers: [AudioBuffer { mNumberChannels: channels, mDataByteSize: (frames * 4 * channels as usize) as u32, mData: samples.as_mut_ptr().cast() }],
+        };
+        match unsafe { ExtAudioFileWrite(self.0, frames as u32, NonNull::from(&mut list)) } {
+            0 => Ok(()),
+            status => Err(Error::new(ACTION, format!("macOS couldn’t write the WAV file (error {status})"))),
+        }
+    }
+
+    /// Finishes the file: its header says how long it is only once this is done.
+    fn close(mut self) -> Result<()> {
+        let file = std::mem::replace(&mut self.0, ptr::null_mut());
+        match unsafe { ExtAudioFileDispose(file) } {
+            0 => Ok(()),
+            status => Err(Error::new(ACTION, format!("macOS couldn’t finish the WAV file (error {status})"))),
+        }
+    }
+}
+
+impl Drop for Wav {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { ExtAudioFileDispose(self.0) };
+        }
+    }
+}
+
 /// How a sound made smaller is written.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Written {
@@ -444,11 +616,7 @@ fn sound_settings(
         }
         match format.mFormatID {
             f if f == kAudioFormatLinearPCM => {
-                let bits = match format.mBitsPerChannel {
-                    b @ (16 | 24 | 32) => b,
-                    _ => 24,
-                };
-                let float = bits == 32 && format.mFormatFlags & kAudioFormatFlagIsFloat != 0;
+                let (bits, float) = pcm_depth(format);
                 set("AVFormatIDKey", &integer(kAudioFormatLinearPCM as i64));
                 set("AVLinearPCMBitDepthKey", &integer(bits as i64));
                 set("AVLinearPCMIsFloatKey", &NSNumber::numberWithBool(float));
@@ -465,6 +633,21 @@ fn sound_settings(
             }
         }
     })
+}
+
+/// The depth PCM keeps a sound in `format` at, and whether it's float: its own, where it's PCM
+/// at a depth Medio writes, and 24 bits otherwise.
+fn pcm_depth(format: &AudioStreamBasicDescription) -> (u32, bool) {
+    let bits = match format.mBitsPerChannel {
+        b @ (16 | 24 | 32) if format.mFormatID == kAudioFormatLinearPCM => b,
+        _ => 24,
+    };
+    (bits, bits == 32 && format.mFormatFlags & kAudioFormatFlagIsFloat != 0)
+}
+
+/// The sample rate a sound in `format` is at, or 48 kHz where its file doesn't say.
+fn own_rate(format: &AudioStreamBasicDescription) -> f64 {
+    if format.mSampleRate.is_finite() && format.mSampleRate >= 8_000.0 { format.mSampleRate } else { 48_000.0 }
 }
 
 /// The depth Apple Lossless keeps a sound in `format` at: its own, as PCM or Apple Lossless has
@@ -602,4 +785,63 @@ fn time(ticks: i64) -> CMTime {
 
 fn seconds(time: CMTime) -> f64 {
     unsafe { time.seconds() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A WAV of 32-bit float stereo at 48 kHz, as Medio records one: `seconds` of a quiet tone.
+    fn float_wav(path: &Path, seconds: f64) {
+        let frames = (seconds * 48_000.0) as u32;
+        let data = frames * 8;
+        let mut file = Vec::new();
+        for bytes in [&b"RIFF"[..], &(36 + data).to_le_bytes(), b"WAVE", b"fmt ", &16u32.to_le_bytes()] {
+            file.extend(bytes);
+        }
+        // IEEE float, 2 channels, 48 kHz, 8 bytes a frame, 32 bits.
+        for bytes in [&3u16.to_le_bytes()[..], &2u16.to_le_bytes(), &48_000u32.to_le_bytes(), &384_000u32.to_le_bytes(), &8u16.to_le_bytes(), &32u16.to_le_bytes()] {
+            file.extend(bytes);
+        }
+        file.extend(b"data");
+        file.extend(data.to_le_bytes());
+        for n in 0..frames {
+            let sample = (n as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.25;
+            file.extend(sample.to_le_bytes());
+            file.extend(sample.to_le_bytes());
+        }
+        std::fs::write(path, file).unwrap();
+    }
+
+    /// A WAV's format tag and bits a sample, and how many bytes of samples it holds.
+    fn wav_format(file: &[u8]) -> (u16, u16, u32) {
+        let (mut at, mut format, mut data) = (12, (0, 0), 0);
+        while at + 8 <= file.len() {
+            let size = u32::from_le_bytes(file[at + 4..at + 8].try_into().unwrap());
+            match &file[at..at + 4] {
+                b"fmt " => format = (u16::from_le_bytes([file[at + 8], file[at + 9]]), u16::from_le_bytes([file[at + 22], file[at + 23]])),
+                b"data" => data = size,
+                _ => {}
+            }
+            at += 8 + size as usize + (size & 1) as usize;
+        }
+        (format.0, format.1, data)
+    }
+
+    #[test]
+    fn a_float_wav_with_a_part_at_another_speed_stays_float() {
+        let dir = std::env::temp_dir().join(format!("medio-cut-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (from, to) = (dir.join("take.wav"), dir.join("cut.wav"));
+        let _ = std::fs::remove_file(&to);
+        float_wav(&from, 2.0);
+        let parts = [Part { start: 0.0, end: 1.0, rate: 1.0 }, Part { start: 1.0, end: 2.0, rate: 2.0 }];
+        let made = cut(&from, &to, &parts, Reencode::default(), |_| {});
+        let file = std::fs::read(&to);
+        let _ = std::fs::remove_dir_all(&dir);
+        let made = made.unwrap();
+        assert!((made.seconds - 1.5).abs() < 0.001, "{}", made.seconds);
+        // Still float, and a second and a half of it exactly: 72,000 stereo frames.
+        assert_eq!(wav_format(&file.unwrap()), (3, 32, 72_000 * 8));
+    }
 }
