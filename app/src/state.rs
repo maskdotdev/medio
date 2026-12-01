@@ -1536,16 +1536,43 @@ impl State {
     /// Copy: the take's own file on the pasteboard, for Finder, Mail or Messages.
     pub fn copy_take(&mut self, id: &str, tx: &mut Tx) {
         if self.copy_file(id, tx) {
-            // Its Copy, or where ⌘C was pressed: from a page with nothing focused, its Play.
-            let from = self.focus_key(tx).filter(|f| f != "close" && !f.starts_with("notice-")).or_else(|| match &self.screen {
-                Screen::Detail(_) => Some("detail-play".to_owned()),
-                Screen::Library => Some(format!("take-{id}")),
-                _ => None,
-            });
-            self.notify("Copied", "Paste the file into Finder, Mail or Messages.", None, false);
-            if let Some(n) = &mut self.notice {
-                n.from = from;
+            self.copied(id, "Copied", "Paste the file into Finder, Mail or Messages.", tx);
+        }
+    }
+
+    /// Copy Path (⌥⌘C): where the take's file is, as text, as Finder's Copy as Pathname has it,
+    /// for a terminal, a script or another app's Open. Looked at now, as Show in Finder does: one
+    /// Medio can't read is still there, and its path is copied; one that isn't where it was
+    /// saved says why, and nothing is.
+    pub fn copy_path(&mut self, id: &str, tx: &mut Tx) {
+        // Mid-rename or mid-move, the path is on its way to another.
+        if self.still_renaming(id) || self.still_moving(id) {
+            return;
+        }
+        let Some(r) = self.library.iter().find(|r| r.id == id) else { return };
+        let gone = if self.demo { r.gone } else { self.engine.check(r).err() };
+        let (path, words) = (r.path.clone(), gone.filter(|g| !g.there()).map(|g| g.words(&r.path)));
+        self.mark_gone(id, gone);
+        match words {
+            Some(words) => self.notify("Couldn’t copy its path", &words, None, true),
+            None => {
+                tx.copy(path.to_string_lossy().into_owned());
+                self.copied(id, "Path Copied", &format::tilde(&path), tx);
             }
+        }
+    }
+
+    /// A Copy's toast, which gives focus back where it was pressed as it closes: its button, its
+    /// row, or from a page with nothing focused, its Play.
+    fn copied(&mut self, id: &str, title: &str, detail: &str, tx: &mut Tx) {
+        let from = self.focus_key(tx).filter(|f| f != "close" && !f.starts_with("notice-")).or_else(|| match &self.screen {
+            Screen::Detail(_) => Some("detail-play".to_owned()),
+            Screen::Library => Some(format!("take-{id}")),
+            _ => None,
+        });
+        self.notify(title, detail, None, false);
+        if let Some(n) = &mut self.notice {
+            n.from = from;
         }
     }
 
@@ -4881,18 +4908,24 @@ impl State {
     fn trimmed_draft(&self, from: &Recording, edit: &crate::trim::Edit, replace: bool) -> Recording {
         let dir = from.path.parent().unwrap_or(Path::new("/"));
         let stem = from.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| from.title.clone());
-        let ext = from.path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+        // A sound made smaller is Apple Lossless or AAC, in an .m4a, whatever it was.
+        let ext = match from.sound_shrunk(edit.shrink) {
+            Some((a, _)) => a.format.extension().to_owned(),
+            None => from.path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default(),
+        };
         let path = library::fresh_path(dir, &crate::trim::title(&stem), &ext);
         let len = path.file_stem().map_or(0, |s| s.to_string_lossy().len());
         let mut now = format::now_unix();
         while self.library.iter().any(|r| r.id == format!("{now}-{len}")) {
             now += 1;
         }
-        // Made smaller, it's listed as it will be until the engine says how it was.
+        // Made smaller, it's listed as it will be until the engine says how it was; a sound, as
+        // it will be.
         let mut from = from.clone();
         if let Some(plan) = self.trim_plan(&from, edit).filter(|_| !edit.shrink.is_none()) {
             from.encoded(&plan);
         }
+        from.shrink_sound(edit.shrink);
         Recording {
             id: format!("{now}-{len}"),
             title: if replace { from.title.clone() } else { crate::trim::title(&from.title) },

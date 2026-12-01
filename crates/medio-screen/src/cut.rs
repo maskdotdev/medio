@@ -12,7 +12,8 @@
 //!
 //! A take made smaller is encoded again the same way, its picture scaled down or at less detail
 //! as [`Shrink`] plans. One made to fit under a size that comes out over it is made again, at a
-//! rate as much lower.
+//! rate as much lower. A sound made smaller is written as Apple Lossless or AAC, and at a lower
+//! sample rate where it's asked for.
 
 use std::path::Path;
 use std::ptr::NonNull;
@@ -45,7 +46,7 @@ use objc2_core_video::{kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_32BG
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSMutableDictionary, NSNumber, NSString, NSURL};
 
 use crate::mac::{integer, key, number, video_settings};
-use crate::{Codec, Error, Made, Part, Picture, Plan, Reencode, Result};
+use crate::{Codec, Error, Made, Part, Picture, Plan, Reencode, Result, Sound};
 
 const ACTION: &str = "Cutting the take";
 
@@ -263,12 +264,20 @@ fn encode(
     }
 
     if let Some((format, track)) = heard {
-        let aac = planned.and_then(|p| p.sound);
-        let rate = if format.mSampleRate.is_finite() && format.mSampleRate >= 8_000.0 { format.mSampleRate } else { 48_000.0 };
-        // AAC's highest rate; the sound is read at the rate it's written.
-        let rate = if aac.is_some() { rate.min(48_000.0) } else { rate };
         // Medio's takes are stereo or mono; anything wider is mixed down to stereo.
         let channels = format.mChannelsPerFrame.clamp(1, 2) as i64;
+        // A movie's sound is as its picture's plan says; a sound's own, as Size says.
+        let to = match (planned, how.shrink.sound) {
+            (Some(plan), _) => plan.sound.map(Written::Aac),
+            (None, Some(Sound::Aac(kbps))) => Some(Written::Aac(kbps as u64 * 1000 / if channels == 1 { 2 } else { 1 })),
+            (None, Some(Sound::Lossless)) => Some(Written::Lossless),
+            (None, None) => None,
+        };
+        let rate = if format.mSampleRate.is_finite() && format.mSampleRate >= 8_000.0 { format.mSampleRate } else { 48_000.0 };
+        let top = how.shrink.rate.filter(|_| planned.is_none()).map_or(f64::INFINITY, f64::from);
+        // At most the rate asked for, and AAC's highest; the sound is read at the rate it's
+        // written.
+        let rate = if matches!(to, Some(Written::Aac(_))) { rate.min(top).min(48_000.0) } else { rate.min(top) };
         let pcm = settings(|set| {
             set("AVFormatIDKey", &integer(kAudioFormatLinearPCM as i64));
             set("AVSampleRateKey", &number(rate));
@@ -284,7 +293,7 @@ fn encode(
             output.setAudioTimePitchAlgorithm(key(AVAudioTimePitchAlgorithmSpectral, "Spectral")?);
             output.setAlwaysCopiesSampleData(false);
         }
-        let out = sound_settings(&format, rate, channels, unsafe { track.estimatedDataRate() }, aac);
+        let out = sound_settings(&format, rate, channels, unsafe { track.estimatedDataRate() }, to);
         if !unsafe { writer.canApplyOutputSettings_forMediaType(Some(&out), audio_type) } {
             return Err(Error::new(ACTION, "the sound’s format can’t be written again"));
         }
@@ -398,23 +407,40 @@ fn lane(
     Ok(Lane { output, input, reached: 0.0, done: false })
 }
 
+/// How a sound made smaller is written.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Written {
+    /// AAC at this many bits a second.
+    Aac(u64),
+    /// Apple Lossless, at the depth the sound has.
+    Lossless,
+}
+
 /// The settings to write sound as `format` is written: AAC at about its bit rate, Apple Lossless
-/// at its depth, PCM at its depth, so lossless stays lossless. Or AAC at `aac` bits a second,
-/// where it's made smaller.
+/// at its depth, PCM at its depth, so lossless stays lossless. Or as `to` says, where it's made
+/// smaller.
 fn sound_settings(
     format: &AudioStreamBasicDescription,
     rate: f64,
     channels: i64,
     data_rate: f32,
-    aac: Option<u64>,
+    to: Option<Written>,
 ) -> Retained<NSDictionary<NSString, AnyObject>> {
     settings(|set| {
         set("AVSampleRateKey", &number(rate));
         set("AVNumberOfChannelsKey", &integer(channels));
-        if let Some(bits) = aac {
-            set("AVFormatIDKey", &integer(kAudioFormatMPEG4AAC as i64));
-            set("AVEncoderBitRateKey", &integer(bits as i64));
-            return;
+        match to {
+            Some(Written::Aac(bits)) => {
+                set("AVFormatIDKey", &integer(kAudioFormatMPEG4AAC as i64));
+                set("AVEncoderBitRateKey", &integer(bits as i64));
+                return;
+            }
+            Some(Written::Lossless) => {
+                set("AVFormatIDKey", &integer(kAudioFormatAppleLossless as i64));
+                set("AVEncoderBitDepthHintKey", &integer(lossless_depth(format)));
+                return;
+            }
+            None => {}
         }
         match format.mFormatID {
             f if f == kAudioFormatLinearPCM => {
@@ -430,15 +456,8 @@ fn sound_settings(
                 set("AVLinearPCMIsNonInterleaved", &NSNumber::numberWithBool(false));
             }
             f if f == kAudioFormatAppleLossless => {
-                // Apple Lossless names the depth of what it was made from in its flags.
-                let bits = match format.mFormatFlags {
-                    1 => 16,
-                    2 => 20,
-                    4 => 32,
-                    _ => 24,
-                };
                 set("AVFormatIDKey", &integer(kAudioFormatAppleLossless as i64));
-                set("AVEncoderBitDepthHintKey", &integer(bits));
+                set("AVEncoderBitDepthHintKey", &integer(lossless_depth(format)));
             }
             _ => {
                 set("AVFormatIDKey", &integer(kAudioFormatMPEG4AAC as i64));
@@ -446,6 +465,26 @@ fn sound_settings(
             }
         }
     })
+}
+
+/// The depth Apple Lossless keeps a sound in `format` at: its own, as PCM or Apple Lossless has
+/// it, a float's at 24 bits, which Apple Lossless can't hold and which keeps every detail heard.
+fn lossless_depth(format: &AudioStreamBasicDescription) -> i64 {
+    match format.mFormatID {
+        f if f == kAudioFormatLinearPCM && format.mFormatFlags & kAudioFormatFlagIsFloat != 0 => 24,
+        f if f == kAudioFormatLinearPCM => match format.mBitsPerChannel {
+            b @ (16 | 24 | 32) => b as i64,
+            _ => 24,
+        },
+        // Apple Lossless names the depth of what it was made from in its flags.
+        f if f == kAudioFormatAppleLossless => match format.mFormatFlags {
+            1 => 16,
+            2 => 20,
+            4 => 32,
+            _ => 24,
+        },
+        _ => 24,
+    }
 }
 
 /// The AAC bit rate Medio offers that `data_rate`, the bits a second a track spends, was likely

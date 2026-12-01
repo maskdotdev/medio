@@ -76,7 +76,8 @@ pub struct Made {
     pub plan: Option<Plan>,
 }
 
-/// Making a take smaller as it's cut: each None keeps the take's own.
+/// Making a take smaller as it's cut: each None keeps the take's own. A movie is made smaller by
+/// its picture, a sound by its format and sample rate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Shrink {
     /// The tallest the picture may be, in pixels: a taller one is scaled down, its shape kept.
@@ -86,6 +87,20 @@ pub struct Shrink {
     /// The most the file may take, in bytes: the picture's size, frame rate and bit rate, and the
     /// sound's, are chosen to fit, in place of `height` and `quality`.
     pub under: Option<u64>,
+    /// The format a sound is written in. A movie's sound is as its picture's plan says.
+    pub sound: Option<Sound>,
+    /// The highest sample rate a sound is written at, in Hz: one recorded faster is resampled.
+    pub rate: Option<u32>,
+}
+
+/// The format a sound is written in again, made smaller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sound {
+    /// Apple Lossless: every sample as it was, at its depth (a float's at 24 bits, past what can
+    /// be heard), in about half the room of WAV.
+    Lossless,
+    /// AAC at this many kbps for stereo, and half that for mono, as Medio records it.
+    Aac(u32),
 }
 
 /// A take's picture as its file has it, for [`Shrink::plan`].
@@ -138,6 +153,12 @@ impl Shrink {
     pub const QUALITIES: [Quality; 3] = [Quality::High, Quality::Medium, Quality::Low];
     /// The sizes offered to fit under, in bytes.
     pub const UNDER: [u64; 3] = [50_000_000, 25_000_000, 10_000_000];
+    /// The AAC bit rates offered to write a sound at, in kbps for stereo, highest first: those
+    /// Medio records at.
+    pub const AAC_KBPS: [u32; 4] = [320, 256, 192, 128];
+    /// The sample rate a sound recorded faster is offered at: past what anyone hears, and AAC's
+    /// highest.
+    pub const RATE: u32 = 48_000;
 
     pub fn is_none(&self) -> bool {
         *self == Shrink::default()

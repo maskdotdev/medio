@@ -5,6 +5,7 @@
 //! cargo run -p medio-screen --example screen -- apps
 //! cargo run -p medio-screen --example screen -- record 5 /tmp/take.mp4 [h264|hevc|prores|proreshq] [fps] [720|1080|native] [area|app:BUNDLE_ID]
 //! cargo run -p medio-screen --example screen -- cut /tmp/take.mp4 /tmp/cut.mp4 1.5-4,6-8.25x4 [fps] [720p|low|25mb]
+//! cargo run -p medio-screen --example screen -- cut /tmp/take.wav /tmp/cut.m4a 0-30 - [lossless|aac256] [48k]
 //! cargo run -p medio-screen --example screen -- shot [width] [/tmp/shot.ppm]
 //! ```
 //! A part ending `xRATE` plays at that speed: `x4` four times as fast, `x0.5` half as fast.
@@ -86,13 +87,17 @@ fn main() {
                     medio_screen::Part { start: a.parse().unwrap(), end: b.parse().unwrap(), rate }
                 })
                 .collect();
-            // Smaller as 720p, low (or medium, high) or 25mb.
+            // Smaller as 720p, low (or medium, high) or 25mb; a sound as lossless or aac256 (or
+            // another rate), at 48k.
             let mut shrink = medio_screen::Shrink::default();
             for word in args.iter().skip(5).map(|w| w.to_ascii_lowercase()) {
                 match word.as_str() {
                     "high" => shrink.quality = Some(medio_screen::Quality::High),
                     "medium" => shrink.quality = Some(medio_screen::Quality::Medium),
                     "low" => shrink.quality = Some(medio_screen::Quality::Low),
+                    "lossless" => shrink.sound = Some(medio_screen::Sound::Lossless),
+                    w if w.starts_with("aac") => shrink.sound = w.trim_start_matches("aac").parse().ok().map(medio_screen::Sound::Aac),
+                    w if w.ends_with('k') => shrink.rate = w.trim_end_matches('k').parse::<f64>().ok().map(|k| (k * 1000.0) as u32),
                     w if w.ends_with('p') => shrink.height = w.trim_end_matches('p').parse().ok(),
                     w if w.ends_with("mb") => shrink.under = w.trim_end_matches("mb").parse::<u64>().ok().map(|m| m * 1_000_000),
                     w => eprintln!("ignoring {w}"),
@@ -131,7 +136,7 @@ fn main() {
                 }
             }
         }
-        _ => eprintln!("usage: screen displays | record SECONDS PATH [codec] [fps] [res] [area|app:BUNDLE_ID] | cut FROM TO START-END[xRATE],... [fps] [720p|low|25mb] | shot [width] [path.ppm]"),
+        _ => eprintln!("usage: screen displays | record SECONDS PATH [codec] [fps] [res] [area|app:BUNDLE_ID] | cut FROM TO START-END[xRATE],... [fps|-] [720p|low|25mb|lossless|aac256|48k] | shot [width] [path.ppm]"),
     }
 }
 

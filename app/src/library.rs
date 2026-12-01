@@ -393,6 +393,73 @@ impl Recording {
         }
     }
 
+    /// The ways Size makes a sound smaller, each smaller than it is: Apple Lossless for WAV, the
+    /// same sound in about half the room; Apple Lossless at 48 kHz for one recorded faster; and
+    /// AAC at each rate Medio records at, only those under its own for AAC, whose sound another
+    /// pass at its rate or higher would only lose. None for a movie, made smaller by its picture.
+    pub fn sound_shrinks(&self) -> Vec<medio_screen::Shrink> {
+        use medio_screen::{Shrink, Sound};
+        if self.video.is_some() {
+            return Vec::new();
+        }
+        let lossless = |rate| Shrink { sound: Some(Sound::Lossless), rate, ..Shrink::default() };
+        let own = self.audio_settings().kbps;
+        let mut all = Vec::new();
+        if self.format == Format::Wav {
+            all.push(lossless(None));
+        }
+        if self.format != Format::Aac && self.sample_rate > Shrink::RATE as f64 {
+            all.push(lossless(Some(Shrink::RATE)));
+        }
+        let aac = Shrink::AAC_KBPS.into_iter().filter(|&k| self.format != Format::Aac || k < own);
+        all.extend(aac.map(|k| Shrink { sound: Some(Sound::Aac(k)), ..Shrink::default() }));
+        all
+    }
+
+    /// Its sound as `shrink` writes it again: how it's encoded, and at what sample rate. None
+    /// where it's kept as it is, and for a movie.
+    pub fn sound_shrunk(&self, shrink: medio_screen::Shrink) -> Option<(AudioSettings, f64)> {
+        use medio_screen::Sound;
+        if self.video.is_some() || (shrink.sound.is_none() && shrink.rate.is_none()) {
+            return None;
+        }
+        let mut a = self.audio_settings();
+        let mut rate = shrink.rate.map_or(self.sample_rate, |top| self.sample_rate.min(top as f64));
+        match shrink.sound {
+            // At its own depth: a float's at 24 bits, as Lossless records it ([`AudioSettings::file_depth`]).
+            Some(Sound::Lossless) => a.format = Format::Alac,
+            Some(Sound::Aac(kbps)) => {
+                (a.format, a.kbps) = (Format::Aac, kbps);
+                rate = rate.min(medio_tap::AAC_MAX_RATE);
+            }
+            None => {}
+        }
+        if rate != self.sample_rate {
+            a.rate = Some(rate.round() as u32);
+        }
+        Some((a, rate))
+    }
+
+    /// Its sound, as `shrink` wrote it again.
+    pub fn shrink_sound(&mut self, shrink: medio_screen::Shrink) {
+        if let Some((a, rate)) = self.sound_shrunk(shrink) {
+            (self.format, self.audio, self.sample_rate) = (a.format, Some(a), rate);
+        }
+    }
+
+    /// About how many bytes `seconds` of its sound take written as `shrink` says: AAC at its bit
+    /// rate, Apple Lossless made from WAV as the recorder estimates it, and Apple Lossless at a
+    /// lower rate as its own file is now, for as many samples. Kept as it is, at its file's rate.
+    pub fn sound_bytes(&self, shrink: medio_screen::Shrink, seconds: f64) -> f64 {
+        let own = if self.seconds > 0.0 { self.bytes as f64 / self.seconds } else { 0.0 };
+        let per_second = match self.sound_shrunk(shrink) {
+            None => own,
+            Some((a, rate)) if a.format == Format::Alac && self.format == Format::Alac => own * rate / self.sample_rate.max(1.0),
+            Some((a, rate)) => a.bytes_per_second(rate),
+        };
+        per_second * seconds.max(0.0)
+    }
+
     /// The waveform as 0..1 heights.
     pub fn levels(&self) -> Vec<f32> {
         self.wave.iter().map(|&v| v as f32 / 255.0).collect()
@@ -2698,6 +2765,64 @@ mod tests {
     /// A test's file given `r`'s tag as it is, as Medio's own tagged it, whatever its number.
     fn put_tag(r: &Recording) {
         assert!(Held::open(&r.path).unwrap().write_tag(r));
+    }
+
+    #[test]
+    fn a_sound_is_offered_only_what_makes_it_smaller() {
+        use medio_screen::{Shrink, Sound};
+        let song = |format: &str, rate: f64, audio: serde_json::Value, bytes_per_second: f64| -> Recording {
+            let path = format!("/tmp/Song.{}", if format == "wav" { "wav" } else { "m4a" });
+            let json = serde_json::json!({"id":"s","title":"Song","path":path,"source":"Music","created":7,"seconds":200.0,"bytes":(bytes_per_second * 200.0) as u64,"format":format,"sample_rate":rate,"audio":audio});
+            serde_json::from_value(json).unwrap()
+        };
+        let lossless = |rate| Shrink { sound: Some(Sound::Lossless), rate, ..Shrink::default() };
+        let aac = |kbps| Shrink { sound: Some(Sound::Aac(kbps)), ..Shrink::default() };
+
+        // WAV at 96 kHz: Apple Lossless, as it is or at 48 kHz, and AAC at every rate.
+        let wav = song("wav", 96_000.0, serde_json::json!({"format":"wav","depth":"bits24"}), 96_000.0 * 2.0 * 3.0);
+        assert_eq!(wav.sound_shrinks(), [lossless(None), lossless(Some(48_000)), aac(320), aac(256), aac(192), aac(128)]);
+        // Lossless keeps its rate and depth; AAC is at most 48 kHz, AAC's highest.
+        let (a, rate) = wav.sound_shrunk(lossless(None)).unwrap();
+        assert_eq!((a.format, a.file_depth(), rate), (Format::Alac, Some(medio_tap::Depth::Bits24), 96_000.0));
+        let (a, rate) = wav.sound_shrunk(aac(256)).unwrap();
+        assert_eq!((a.format, a.kbps, a.rate, rate), (Format::Aac, 256, Some(48_000), 48_000.0));
+        assert_eq!(wav.sound_shrunk(Shrink::default()), None);
+        // About its room for 100 s: as it is, by its file; AAC by its rate; Lossless from WAV as the
+        // recorder estimates it; and at half the rate, half of that.
+        assert_eq!(wav.sound_bytes(Shrink::default(), 100.0).round(), 57_600_000.0);
+        assert_eq!(wav.sound_bytes(aac(256), 100.0).round(), 3_200_000.0);
+        assert_eq!(wav.sound_bytes(lossless(None), 100.0).round(), 31_680_000.0);
+        assert_eq!(wav.sound_bytes(lossless(Some(48_000)), 100.0).round(), 15_840_000.0);
+        // Written again, it's listed as it is now.
+        let mut made = wav.clone();
+        made.shrink_sound(aac(320));
+        assert_eq!((made.format, made.sample_rate, made.format_line().as_str()), (Format::Aac, 48_000.0, "AAC · 320 kbps"));
+
+        // 32-bit float WAV: Apple Lossless at 24 bits, as Lossless records it.
+        let float = song("wav", 48_000.0, serde_json::json!({"format":"wav","depth":"float32"}), 48_000.0 * 2.0 * 4.0);
+        assert_eq!(float.sound_shrinks()[0], lossless(None));
+        let mut made = float.clone();
+        made.shrink_sound(lossless(None));
+        assert_eq!(made.format_line(), "Lossless · 24-bit");
+
+        // Apple Lossless: AAC, and at 48 kHz only from faster, by its own file's room.
+        let alac = song("alac", 48_000.0, serde_json::json!({"format":"alac","depth":"bits24"}), 150_000.0);
+        assert_eq!(alac.sound_shrinks(), [aac(320), aac(256), aac(192), aac(128)]);
+        let fast = song("alac", 96_000.0, serde_json::json!({"format":"alac","depth":"bits24"}), 300_000.0);
+        assert_eq!(fast.sound_shrinks()[0], lossless(Some(48_000)));
+        assert_eq!(fast.sound_bytes(lossless(Some(48_000)), 100.0).round(), 15_000_000.0);
+
+        // AAC: only lower rates, and nothing under its lowest. Mono at half the bits.
+        let aac256 = song("aac", 48_000.0, serde_json::json!({"format":"aac","kbps":256}), 32_000.0);
+        assert_eq!(aac256.sound_shrinks(), [aac(192), aac(128)]);
+        assert!(song("aac", 48_000.0, serde_json::json!({"format":"aac","kbps":128}), 16_000.0).sound_shrinks().is_empty());
+        let mono = song("aac", 48_000.0, serde_json::json!({"format":"aac","kbps":256,"channels":"mono"}), 16_000.0);
+        assert_eq!(mono.sound_bytes(aac(192), 100.0).round(), 1_200_000.0);
+
+        // A movie is made smaller by its picture.
+        let movie = Recording { video: Some(Video { codec: Codec::H264, width: 1920, height: 1080, fps: 30, sound: true, dropped: 0, sound_gaps: 0, sounds: None }), ..wav.clone() };
+        assert!(movie.sound_shrinks().is_empty());
+        assert_eq!(movie.sound_shrunk(aac(256)), None);
     }
 
     #[test]

@@ -813,7 +813,10 @@ pub fn view(s: &State, r: &Recording, l: &Look, handed: bool, cx: &mut Cx<State>
     // player's width, once the facts have chosen their place, and never choosing it, so it never
     // flips. The picture, or the waveform under a toast, gives the second row its room.
     let inner = width - 40.0 - if side { SIDE_W + SIDE_GAP } else { 0.0 };
-    let split = trim.is_some() && inner < trim_row_need(r, l);
+    let (tools_w, actions_w) = trim_row_widths(r, l);
+    let split = trim.is_some() && inner < tools_w + TRIM_STATUS_LEAST + actions_w;
+    // What the status between them has, to say as much as fits.
+    let status_w = inner - tools_w - if split { 0.0 } else { actions_w };
     let tall = if split { (tall - TRIM_SPLIT_ROOM).max(PICTURE_LEAST.min(tall)) } else { tall };
     let (h, sound) = match (&r.video, page_h) {
         (Some(v), _) => (if folded && s.facts_open { STRIP_H_OPEN } else { STRIP_H }, v.sound),
@@ -879,7 +882,7 @@ pub fn view(s: &State, r: &Recording, l: &Look, handed: bool, cx: &mut Cx<State>
     if r.is_video() {
         player = player.child(picture(s, r, l, tall).mb(6.0));
     }
-    let player = player.child(scrubber).child(times).child(transport).children(trim.map(|t| trim_actions(s, r, l, t, split)));
+    let player = player.child(scrubber).child(times).child(transport).children(trim.map(|t| trim_actions(s, r, l, t, split, status_w)));
     let reveal = match reach {
         Some(reach) => el().pin(Some(0.0), Some(reach - 1.0), None, None),
         None => el().pin(Some(0.0), None, None, Some(0.0)),
@@ -1096,25 +1099,35 @@ pub fn speed_label(rate: f64) -> String {
     if rate.fract() == 0.0 { format!("{}×", rate as i64) } else { format!("{rate}×") }
 }
 
-/// How wide trimming's row is in one line at its widest: its buttons with their longest labels,
-/// the gaps between them, and the least the status between has. Measured, so it's known before
-/// the row is laid out.
-fn trim_row_need(r: &Recording, l: &Look) -> f32 {
+/// How wide trimming's buttons are at their widest, each group with its gaps to the status
+/// between them: Cut, Speed and Size before it, and Cancel, Replace and Save as New Take after.
+/// Measured, so it's known before the row is laid out. Size always says just that, so the row
+/// fits in one line in the window Medio opens at, with the status saying what's chosen.
+fn trim_row_widths(r: &Recording, l: &Look) -> (f32, f32) {
     let k = &l.k;
     let m = k.metrics.button.unwrap_or_else(|| rune_kit::ButtonMetrics::kit(k)).get(ControlSize::Regular);
     let wide = |label: &str| rune::text::measure(label, &[], k.ty.ui_medium, None).0.ceil();
     let button = |label: &str, icon: bool| 2.0 * m.padding_x + if icon { m.icon + 6.0 } else { 0.0 } + wide(label);
-    let mut buttons = vec![button("Cut…", true), button("Speed", true), button("Cancel", false), button("Replace", false), button("Save as New Take", false)];
-    if r.is_video() {
-        buttons.push(button(&size_labels().into_iter().max_by(|a, b| wide(a).total_cmp(&wide(b))).unwrap_or_default(), true));
+    let mut tools = vec![button("Cut…", true), button("Speed", true)];
+    if r.is_video() || !r.sound_shrinks().is_empty() {
+        tools.push(button("Size", true));
     }
-    buttons.iter().sum::<f32>() + 8.0 * buttons.len() as f32 + TRIM_STATUS_LEAST
+    let actions = [button("Cancel", false), button("Replace", false), button("Save as New Take", false)];
+    let row = |all: &[f32]| all.iter().sum::<f32>() + 8.0 * all.len() as f32;
+    (row(&tools), row(&actions))
 }
 
-/// Trimming, under the transport: Cut and Speed for the part chosen, Size for a movie, what to
-/// do, and Cancel, Replace and Save as New Take, the default, as Return presses it. Saving, how
-/// far it is. `split`: the last three in a row of their own, trailing, under the rest.
-fn trim_actions(s: &State, r: &Recording, l: &Look, t: &crate::trim::Trim, split: bool) -> El {
+/// What trimming says before anything's chosen, as much of it as fits in `room`.
+fn trim_hint(l: &Look, room: f32) -> &'static str {
+    const SAID: [&str; 3] = ["Drag an end, or press X to mark a part", "Drag an end, or X to mark a part", "Press X to mark a part"];
+    SAID.into_iter().find(|said| rune::text::measure(said, &[], l.k.ty.small, None).0 <= room).unwrap_or(SAID[2])
+}
+
+/// Trimming, under the transport: Cut and Speed for the part chosen, Size for a movie or a sound,
+/// what to do, and Cancel, Replace and Save as New Take, the default, as Return presses it. Saving, how
+/// far it is. `split`: the last three in a row of their own, trailing, under the rest. `room`: the
+/// status's width, for its hint.
+fn trim_actions(s: &State, r: &Recording, l: &Look, t: &crate::trim::Trim, split: bool, room: f32) -> El {
     let k = &l.k;
     let changed = t.edit.changed();
     let saving = t.saving;
@@ -1162,7 +1175,7 @@ fn trim_actions(s: &State, r: &Recording, l: &Look, t: &crate::trim::Trim, split
             let said = said.join(" · ");
             row().min_w(0.0).shrink().role("status").help(said.clone()).child(text(said).font(l.tnum(12.0, 500.0)).color(k.c.text_muted).truncate())
         }
-        (None, None) => row().min_w(0.0).shrink().child(text("Drag an end, or press X to mark a part").font(k.ty.small).color(k.c.text_faint).truncate()),
+        (None, None) => row().min_w(0.0).shrink().child(text(trim_hint(l, room)).font(k.ty.small).color(k.c.text_faint).truncate()),
     };
     let busy = saving.is_some();
     let tools = row()
@@ -1190,7 +1203,7 @@ fn trim_actions(s: &State, r: &Recording, l: &Look, t: &crate::trim::Trim, split
                 .key("trim-cut")
         })
         .child(speed_button(l, t))
-        .children(size_button(s, r, l, t))
+        .children(size_button(s, r, l, t).or_else(|| sound_size_button(r, l, t)))
         .child(status.grow(1.0));
     let actions = [
         button("Cancel", ButtonVariant::Ghost, "Leave it as it was (Esc)").disabled(busy).on_press_tx(|s: &mut State, tx| s.cancel_trim(tx)).build(k).press_on_return().key("trim-cancel"),
@@ -1250,11 +1263,16 @@ fn speed_button(l: &Look, t: &crate::trim::Trim) -> El {
         .key("trim-speed")
 }
 
-/// "Up to 22 MB", "H.264 · up to …" where the codec changes, or made to fit under a size, what
-/// Medio chose, "1306 × 720 · 30 fps": what a take made smaller is made, beside Size, which says
-/// what's chosen.
+/// What Size chose and what it makes, in the status beside it, since Size itself only says
+/// "Size": "720p · Low · up to 22 MB", "Low Quality · H.264 · up to …" where the codec changes,
+/// or made to fit under a size, what Medio chose, "Under 25 MB · 1306 × 720 · 30 fps". A
+/// sound's, "AAC 256 kbps · about 7.1 MB".
 fn shrunk(s: &State, r: &Recording, t: &crate::trim::Trim) -> String {
     let shrink = t.edit.shrink;
+    let chosen = size_label(shrink);
+    if !r.is_video() {
+        return format!("{chosen} · about {}", format::bytes(r.sound_bytes(shrink, t.edit.kept()) as u64));
+    }
     let Some(plan) = s.trim_plan(r, &t.edit) else {
         return match shrink.under {
             Some(b) => format!("Too long to fit under {}", format::estimate(b)),
@@ -1262,7 +1280,7 @@ fn shrunk(s: &State, r: &Recording, t: &crate::trim::Trim) -> String {
         };
     };
     match shrink.under {
-        Some(_) => format!("{} × {} · {} fps", plan.width, plan.height, plan.fps),
+        Some(_) => format!("{chosen} · {} × {} · {} fps", plan.width, plan.height, plan.fps),
         None => {
             let codec = r.video.as_ref().filter(|v| v.codec != plan.codec).map_or_else(String::new, |_| format!("{} · ", plan.codec.label()));
             // The sound kept as it is: PCM beside ProRes, else AAC as Medio records it.
@@ -1272,38 +1290,38 @@ fn shrunk(s: &State, r: &Recording, t: &crate::trim::Trim) -> String {
                 _ => 256_000.0,
             };
             match plan.bytes(t.edit.kept(), sound) {
-                Some(b) if codec.is_empty() => format!("Up to {}", format::estimate(b as u64)),
-                Some(b) => format!("{codec}up to {}", format::estimate(b as u64)),
-                None => format!("{codec}{} × {}", plan.width, plan.height),
+                Some(b) => format!("{chosen} · {codec}up to {}", format::estimate(b as u64)),
+                None => format!("{chosen} · {codec}{} × {}", plan.width, plan.height),
             }
         }
     }
 }
 
-/// Size's label: what's chosen, as "720p · Low", "Low Quality" or "Under 25 MB".
+/// What Size has chosen, as the status beside it says: "720p · Low", "Low Quality" or "Under 25
+/// MB"; for a sound, "AAC 256 kbps", "Lossless" or "Lossless 48 kHz", as File Info has it.
 fn size_label(shrink: medio_screen::Shrink) -> String {
+    use medio_screen::Sound;
+    let khz = |rate: u32| medio_tap::khz(rate as f64);
+    match (shrink.sound, shrink.rate) {
+        (Some(Sound::Aac(kbps)), _) => return format!("AAC {kbps} kbps"),
+        (Some(Sound::Lossless), Some(rate)) => return format!("Lossless {}", khz(rate)),
+        (Some(Sound::Lossless), None) => return "Lossless".to_owned(),
+        (None, Some(rate)) => return khz(rate),
+        (None, None) => {}
+    }
     match (shrink.under, shrink.height, shrink.quality) {
         (Some(b), _, _) => format!("Under {}", format::estimate(b)),
         (None, Some(h), Some(q)) => format!("{h}p · {}", q.label()),
         (None, Some(h), None) => format!("{h}p"),
         (None, None, Some(q)) => format!("{} Quality", q.label()),
-        (None, None, None) => "Size".to_owned(),
+        (None, None, None) => "Full Size".to_owned(),
     }
-}
-
-/// Every label Size can have, to make room for its longest.
-fn size_labels() -> Vec<String> {
-    use medio_screen::Shrink;
-    let heights = Shrink::HEIGHTS.into_iter().map(Some).chain([None]);
-    let mut all: Vec<String> = heights.flat_map(|height| Shrink::QUALITIES.into_iter().map(Some).chain([None]).map(move |quality| size_label(Shrink { height, quality, under: None }))).collect();
-    all.extend(Shrink::UNDER.map(|b| size_label(Shrink { under: Some(b), ..Shrink::default() })));
-    all
 }
 
 /// Size, beside Speed, for a movie: its picture made smaller in one of three ways, each checked
 /// where it's chosen. A smaller resolution, its shape kept; less detail; or a file to fit under a
 /// size, which Medio fits by choosing both, and which a take too long for it, or already under
-/// it, can't be given. Its label says what's chosen.
+/// it, can't be given. The status beside it says what's chosen ([`shrunk`]).
 fn size_button(s: &State, r: &Recording, l: &Look, t: &crate::trim::Trim) -> Option<El> {
     use medio_screen::{Quality, Shrink};
     let k = &l.k;
@@ -1336,7 +1354,7 @@ fn size_button(s: &State, r: &Recording, l: &Look, t: &crate::trim::Trim) -> Opt
         };
         menu = menu.item(PopupItem::new(format!("under:{b}"), title).checked(shrink.under == Some(b)).enabled(fits && (now > b as f64 || shrink.under == Some(b))));
     }
-    let button = Button::new(size_label(shrink))
+    let button = Button::new("Size")
         .variant(ButtonVariant::Neutral)
         .control_size(ControlSize::Regular)
         .help("Make the saved take smaller: a smaller picture, less detail, or a file that fits under a size".to_owned())
@@ -1352,6 +1370,65 @@ fn size_button(s: &State, r: &Recording, l: &Look, t: &crate::trim::Trim) -> Opt
                     "under" => next = Shrink { under: value.parse().ok(), ..Shrink::default() },
                     _ => return,
                 }
+                s.trim_shrink(next);
+            });
+        })
+        .build(k)
+        .press_on_return()
+        .key("trim-size");
+    Some(button)
+}
+
+/// Size, beside Speed, for a sound: written again as Apple Lossless, every sample kept in less
+/// room, or as AAC, far smaller, each with about the room the parts kept would take, and the
+/// way it is now first, to weigh them by. Only what's smaller than it is is offered
+/// ([`Recording::sound_shrinks`]): none at all for AAC at 128 kbps, which has no Size. As a
+/// movie's, the status beside it says what's chosen.
+fn sound_size_button(r: &Recording, l: &Look, t: &crate::trim::Trim) -> Option<El> {
+    use medio_screen::{Shrink, Sound};
+    let offered = r.sound_shrinks();
+    if offered.is_empty() {
+        return None;
+    }
+    let k = &l.k;
+    let shrink = t.edit.shrink;
+    let kept = t.edit.kept();
+    let about = |s: Shrink| format::bytes(r.sound_bytes(s, kept) as u64);
+    let own = format!("{} · {}", r.format_line(), medio_tap::khz(r.sample_rate));
+    let mut menu = PopupMenu::new().item(PopupItem::new("as", format!("As Recorded · {own} · {}", about(Shrink::default()))).checked(shrink.is_none()));
+    // As recorded, Apple Lossless and AAC, each apart, as a movie's sizes and qualities are.
+    let mut group = 0;
+    for (i, &each) in offered.iter().enumerate() {
+        let (now, what) = match (each.sound, each.rate) {
+            (Some(Sound::Lossless), Some(rate)) => (1, format!("Apple Lossless · {}", medio_tap::khz(rate as f64))),
+            // From 32-bit float, at 24 bits, as Lossless records: all that can be heard.
+            (Some(Sound::Lossless), None) if r.audio_settings().depth == medio_tap::Depth::Float32 => (1, "Apple Lossless · 24-bit".to_owned()),
+            (Some(Sound::Lossless), None) => (1, "Apple Lossless · the same sound".to_owned()),
+            (Some(Sound::Aac(kbps)), _) => (2, format!("AAC · {kbps} kbps")),
+            (None, _) => continue,
+        };
+        if now != group {
+            (menu, group) = (menu.separator(), now);
+        }
+        menu = menu.item(PopupItem::new(i.to_string(), format!("{what} · about {}", about(each))).checked(shrink == each));
+    }
+    let button = Button::new("Size")
+        .variant(ButtonVariant::Neutral)
+        .control_size(ControlSize::Regular)
+        .help("Make the saved take smaller: Apple Lossless keeps every sample, and AAC takes far less room".to_owned())
+        .icon(&SHRINK)
+        .disabled(t.saving.is_some() || t.marking.is_some())
+        .on_press_tx(move |_: &mut State, tx| {
+            let offered = offered.clone();
+            tx.popup_menu(menu.clone(), "trim-size", move |s: &mut State, picked, _| {
+                let next = match picked {
+                    Some("as") => Shrink::default(),
+                    Some(i) => match i.parse::<usize>().ok().and_then(|i| offered.get(i)) {
+                        Some(&each) => each,
+                        None => return,
+                    },
+                    None => return,
+                };
                 s.trim_shrink(next);
             });
         })

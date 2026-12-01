@@ -142,8 +142,11 @@ pub fn take_menu(s: &mut State, id: &str, from: RenameAt, at: impl Into<rune::Po
         (true, false) => menu.item(PopupItem::new("move", "Move Again").symbol("folder.badge.plus").enabled(!renaming)),
         (false, _) => menu,
     };
+    // Its path, wherever Show in Finder can show it: as Finder's Copy as Pathname, for a terminal
+    // or another app's Open.
     let menu = menu
         .item(PopupItem::new("copy", "Copy").symbol("doc.on.doc").enabled(!away))
+        .item(PopupItem::new("copy-path", "Copy Path").symbol("doc.on.clipboard").enabled((!away || there) && !moving && !renaming))
         .separator()
         .item(if away { PopupItem::new("trash", "Remove from Library").symbol("minus.circle") } else { PopupItem::new("trash", "Move to Trash").symbol("trash").enabled(!moving && !renaming) });
     let id = r.id.clone();
@@ -160,6 +163,7 @@ pub fn take_menu(s: &mut State, id: &str, from: RenameAt, at: impl Into<rune::Po
         Some("reveal") => s.reveal_take(&id, tx),
         Some("move") => s.move_out(&id),
         Some("copy") => s.copy_take(&id, tx),
+        Some("copy-path") => s.copy_path(&id, tx),
         Some("trash") => s.trash(&id),
         _ => {}
     });
@@ -395,13 +399,21 @@ fn take(s: &State, l: &Look, r: &Recording, index: usize, total: usize, narrow: 
                 take_menu(s, &menu_key, RenameAt::Row, row_key.as_str(), tx);
                 true
             }
-            // Finder's keys for the focused row: ⌘⌫ trashes, ⌘C copies, ⇧⌘R shows the file.
+            // Finder's keys for the focused row: ⌘⌫ trashes, ⌘C copies, ⌥⌘C copies its path, ⇧⌘R
+            // shows the file.
             rune::Key::Backspace | rune::Key::Delete if ev.mods.cmd => {
                 s.trash(&space);
                 true
             }
-            _ if ev.is_command('c') && !ev.mods.shift => {
+            _ if ev.is_command('c') && !ev.mods.shift && !ev.mods.alt => {
                 s.copy_take(&space, tx);
+                true
+            }
+            // Copy Path is off, as Show in Finder is, for a file that isn't in its place.
+            _ if ev.is_command('c') && !ev.mods.shift && ev.mods.alt => {
+                if !away.is_some_and(|g| !g.there()) {
+                    s.copy_path(&space, tx);
+                }
                 true
             }
             // Show in Finder is off for a file that isn't in its place, on the row's menu and the

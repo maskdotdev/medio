@@ -336,7 +336,7 @@ pub fn scene_trim_size(s: &mut State) {
         t.edit.set_start(12.0);
         t.edit.set_end(181.5);
         t.edit.cut(58.0, 84.0);
-        t.edit.shrink = crate::trim::Shrink { height: Some(720), quality: Some(medio_screen::Quality::Low), under: None };
+        t.edit.shrink = crate::trim::Shrink { height: Some(720), quality: Some(medio_screen::Quality::Low), ..Default::default() };
     });
 }
 
@@ -374,6 +374,15 @@ pub fn scene_trim_audio(s: &mut State) {
     trimming(s, "demo-2", 84.0, |t| {
         t.edit.set_start(6.5);
         t.edit.cut(40.0, 58.0);
+    });
+}
+
+/// A song made smaller as it's trimmed: Apple Lossless written as AAC at 256 kbps, the Size
+/// button and the status saying so.
+pub fn scene_trim_sound_size(s: &mut State) {
+    trimming(s, "demo-2", 84.0, |t| {
+        t.edit.set_start(6.5);
+        t.edit.shrink = crate::trim::Shrink { sound: Some(medio_screen::Sound::Aac(256)), ..Default::default() };
     });
 }
 

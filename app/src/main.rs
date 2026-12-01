@@ -229,6 +229,16 @@ fn menus(m: MenuState) -> Vec<MenuItem<State>> {
         .enabled(m.take && (!m.away || m.there))
         .key_equivalent(shortcut("mod+shift+r"))
         .keys_first(),
+        MenuItem::new("Copy Path", |s: &mut State, tx: &mut Tx| {
+            if let Some(id) = detail_id(s) {
+                s.copy_path(&id, tx);
+            }
+        })
+        .id("copy-path")
+        .menu("File")
+        .enabled(m.take && (!m.away || m.there) && !m.moving && !m.renaming)
+        .key_equivalent(shortcut("mod+alt+c"))
+        .keys_first(),
     ])
     .chain(m.staged.then(|| {
         MenuItem::new(if m.moving { "Moving…" } else { "Move Again" }, |s: &mut State, _: &mut Tx| {
@@ -448,7 +458,8 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     let Some(id) = detail_id(s) else { return false };
-    if ev.is_command('c') && !ev.mods.shift && s.renaming.is_none() {
+    // ⌥⌘C is File › Copy Path's.
+    if ev.is_command('c') && !ev.mods.shift && !ev.mods.alt && s.renaming.is_none() {
         s.copy_take(&id, tx);
         return true;
     }
@@ -587,6 +598,7 @@ fn main() {
             ("trim-under", demo::scene_trim_under),
             ("video-tall", demo::scene_video_tall),
             ("trim-audio", demo::scene_trim_audio),
+            ("trim-sound-size", demo::scene_trim_sound_size),
             ("trim-saving", demo::scene_trim_saving),
             ("record-narrow", demo::scene_record_narrow),
             ("index-failed", demo::scene_index_failed),
