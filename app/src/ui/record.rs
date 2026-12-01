@@ -7,7 +7,7 @@ use crate::engine::Msg;
 use crate::format;
 use crate::prefs::Kind;
 use crate::library::Recording;
-use crate::state::{Block, Blocker, Grid, METER_H, Mode, NoticeAction, Rec, RenameAt, SCOPE_BARS, SCOPE_BAR_W, SCOPE_H, SCOPE_PITCH, Signal, State};
+use crate::state::{Grid, METER_H, Mode, NoticeAction, Rec, RenameAt, SCOPE_BARS, SCOPE_BAR_W, SCOPE_H, SCOPE_PITCH, Signal, State};
 use medio_screen::{Area, Codec, Display, FRAME_RATES, Quality, Resolution, VideoSettings, WindowFrame, WindowedApp};
 use medio_tap::{AAC_KBPS, AudioSettings, Channels, Depth, Format, Permission, SAMPLE_RATES};
 use rune::{Align, Color, Drag, El, Phase, Pixels, PopupItem, PopupMenu, ScrollFade, ScrollSpec, col, el, icon, row, text};
@@ -528,11 +528,17 @@ fn aside(s: &State, e: El) -> El {
     }
 }
 
-/// Sources at the top and the dock (meters, timer, button) at the bottom, which never moves.
-/// The scope sits right above the dock: at rest a short readiness band, with the take just saved
-/// over it; while recording it opens upward into all the room the sources leave. At rest in
-/// Entire Mac or Entire Screen, the source card takes that room instead and shows what a take
-/// would hold. `compact` is a short window: the band keeps only its label and the timer shrinks.
+/// Whether the scope stands between the source card and the dock: only while a take starts, runs
+/// or saves. At rest the page holds what to record and the button, as Voice Memos does: the card
+/// says what a take would hold, and the caption under the button what's in its way.
+pub fn band_shows(s: &State) -> bool {
+    !matches!(s.rec, Rec::Idle)
+}
+
+/// Sources at the top and the button at the bottom, which never moves. While a take runs, the
+/// scope opens between them into all the room the sources leave, and the meters, the timer and
+/// the file's size stand over the button. At rest the source card takes that room instead and
+/// shows what a take would hold. `compact` is a short window: the timer and button shrink.
 pub fn view(s: &State, l: &Look, compact: bool, narrow: bool, toast: Option<El>) -> El {
     // Set again if the source card shows the picks under its chips.
     s.scope.summary.set(false);
@@ -544,13 +550,7 @@ pub fn view(s: &State, l: &Look, compact: bool, narrow: bool, toast: Option<El>)
         top = top.grow(1.0);
     }
     let take = s.last_take.as_deref().filter(|_| !s.busy() && !s.scope.yields.get()).and_then(|id| s.library.iter().find(|r| r.id == id));
-    // Under the take just saved, or in a short window, the band keeps only its label. Apps mode
-    // at rest in its compact form gives even that to the chips, with or without a take just
-    // saved: their header says what's picked, the caption under the button what blocks a take,
-    // the card's notes who's left out. At rest a notice takes the band's place, as it takes the
-    // readout's: "Ready" beside a failure, or its edges peeking out past the notice, would read
-    // as a mistake.
-    let band = (!(s.mode == Mode::Apps && compact && matches!(s.rec, Rec::Idle))).then(|| aside(s, scope(s, l, (compact || take.is_some()) && matches!(s.rec, Rec::Idle))));
+    let band = band_shows(s).then(|| aside(s, scope(s, l)));
     // The notice gets room for its words under the card over it: the slot under a take, or the
     // middle itself, is at least as tall as it needs.
     let [alone, under_take] = s.scope.toast_slot.get();
@@ -559,7 +559,7 @@ pub fn view(s: &State, l: &Look, compact: bool, narrow: bool, toast: Option<El>)
         _ => band,
     };
     let middle = col().w_full().max_w(column).gap(12.0).children(take.map(|t| last_take(s, l, t, compact, narrow))).children(band);
-    let dock = col().w_full().max_w(column).gap(if compact { 10.0 } else { 16.0 }).child(aside(s, readout(s, l, compact, narrow))).child(button(s, l, compact));
+    let dock = col().w_full().max_w(column).gap(if compact { 10.0 } else { 16.0 }).children(s.busy().then(|| aside(s, readout(s, l, compact, narrow)))).child(button(s, l, compact, narrow));
     // While a take runs, the card holds only what's recording, and keeps its height: the scope
     // under it gives way instead, as its height follows the room it's left.
     let mut sources = col().key("record-sources").w_full().items_center().px(28.0).pt(14.0).pb(10.0).child(top);
@@ -693,18 +693,26 @@ fn banner(s: &State, l: &Look) -> Option<El> {
 /// Hidden for its first 0.4 s, then fades in: for a status that only matters if it lasts.
 const LATE: &[rune::Beat] = &[rune::Beat::new(0.0).opacity(0.0), rune::Beat::new(0.4).opacity(0.0), rune::Beat::new(0.6)];
 
-/// One bar's bounce: it sinks into the clipped row and rises again, so it reads shorter then taller.
-const BOUNCE: &[rune::Beat] = &[rune::Beat::new(0.0), rune::Beat::new(0.45).translate(0.0, 5.0), rune::Beat::new(0.9)];
+/// One bar's bounce, as the heights it steps through in a second: it sinks and rises again.
+const POSES: [f32; 6] = [10.0, 8.0, 6.0, 5.0, 6.0, 8.0];
+/// A pose shows for its sixth of the second and is gone for the rest: a step, not a fade.
+const POSE_STOPS: &[(f32, f32)] = &[(0.0, 1.0), (1.0 / 6.0 - 0.0005, 1.0), (1.0 / 6.0, 0.0), (1.0, 0.0)];
 
 /// Three bars that bounce while an app plays; still, at three heights, under Reduce Motion. They
-/// move rather than fade, so the green stays solid (over 4.5:1 on the pill) at every frame.
+/// move rather than fade, so the green stays solid (over 4.5:1 on the pill) at every frame. Each
+/// steps through its heights 12 times a second, as the Mac's spinner ticks, one solid at a time:
+/// a bounce at display rate held the window at 120 frames a second while anything played.
 fn playing_bars(l: &Look) -> El {
     let c = if l.dark { super::srgb(0x79, 0xda, 0x89) } else { super::srgb(0x00, 0x7a, 0x35) };
-    let bar = |h: f32, delay: f64| match l.calm {
+    let bar = |h: f32, lag: usize| match l.calm {
         true => el().w(2.0).h(h).radius(1.0).fill(c),
-        false => el().w(2.0).h(10.0).radius(1.0).fill(c).sequence(rune::Sequence::new(BOUNCE).delay(delay).repeating()),
+        false => POSES.iter().enumerate().fold(el().w(2.0).h(10.0), |bar, (i, &p)| {
+            let phase = ((i + lag) % POSES.len()) as f32 / POSES.len() as f32;
+            let still = if (i + lag).is_multiple_of(POSES.len()) { 1.0 } else { 0.0 };
+            bar.child(el().absolute(0.0, 10.0 - p).w(2.0).h(p).radius(1.0).fill(c).cycle(rune::Cycle { period: 1.0, phase, stops: POSE_STOPS, still, fps: 12.0 }))
+        }),
     };
-    row().h(10.0).gap(1.5).items_end().clip_rounded(0.0).a11y_hidden().child(bar(6.0, 0.0)).child(bar(10.0, 0.3)).child(bar(7.0, 0.6))
+    row().h(10.0).gap(1.5).items_end().a11y_hidden().child(bar(6.0, 0)).child(bar(10.0, 1)).child(bar(7.0, 3))
 }
 
 /// A pickable app: its icon, name and a status line. Picked chips take the Mac's accent.
@@ -839,7 +847,7 @@ fn source(s: &State, l: &Look, narrow: bool, compact: bool) -> El {
                 (true, true) => screen_large(s, l),
                 (true, false) => mac_large(s, l),
                 (false, true) => screen_body(s, l, compact),
-                (false, false) => audio_body(s, l, compact),
+                (false, false) => audio_body(s, l),
             };
             // Measured each frame: its size comes from the card's room, never from what's inside.
             col().key("source-room").w_full().grow(1.0).min_h(0.0).justify_center().items_center().child(inner)
@@ -850,7 +858,7 @@ fn source(s: &State, l: &Look, narrow: bool, compact: bool) -> El {
             s.scope.cut.set(0.0);
             s.scope.hidden.set(0);
             s.scope.summary.set(false);
-            let lead = if screen { screen_body(s, l, compact) } else { audio_body(s, l, compact) };
+            let lead = if screen { screen_body(s, l, compact) } else { audio_body(s, l) };
             col()
                 .key("apps-body")
                 .w_full()
@@ -860,7 +868,7 @@ fn source(s: &State, l: &Look, narrow: bool, compact: bool) -> El {
                 .child(apps_spare(s, l))
         }
         (false, _, true) => screen_body(s, l, compact),
-        (false, _, false) => audio_body(s, l, compact),
+        (false, _, false) => audio_body(s, l),
     };
     // Built after the body, whose chips say whether the picker's row carries their count.
     let header = if picker_own_row(s) {
@@ -1117,11 +1125,7 @@ fn picked_summary(s: &State, l: &Look, spare: f32) -> Option<El> {
         1 => format!("Only this app, in {mix}."),
         _ => format!("Only these apps, mixed to {mix}."),
     };
-    let (title, body): (String, [&str; 2]) = if picked.is_empty() {
-        ("No apps picked yet".into(), ["Pick the apps to record above.", "Only their sound goes in the file."])
-    } else {
-        (format::names(&names, 3), [only.as_str(), "Everything else is left out."])
-    };
+    let (title, body): (String, [&str; 1]) = if picked.is_empty() { ("No apps picked yet".into(), ["Pick the apps to record above."]) } else { (format::names(&names, 3), [only.as_str()]) };
     // Tall, it's a picture with a caption, centred in the room like the Screen map and the
     // Entire forms. Short, it's a line of words, so it starts where the chips and the note do.
     if big {
@@ -1177,12 +1181,7 @@ fn large(l: &Look, key: &str, picture: El, title: String, body: &[&str], under: 
 fn mac_large(s: &State, l: &Look) -> El {
     let k = &l.k;
     let tile = row().size(56.0, 56.0).radius(14.0).center().fill(k.c.layer_03).a11y_hidden().child(icon(&DISPLAY, 28.0).color(k.c.icon_muted));
-    let mix = if s.prefs.audio.channels == Channels::Mono {
-        "Every app mixed to mono, except Medio itself."
-    } else {
-        "Every app mixed to stereo, except Medio itself."
-    };
-    let body = [mix, "Alerts and notification sounds are included."];
+    let body = [if s.prefs.audio.channels == Channels::Mono { "Every app, mixed to mono, alerts included." } else { "Every app, mixed to stereo, alerts included." }];
     let mut playing: Vec<_> = s.apps.iter().filter(|a| a.playing).collect();
     playing.sort_by_key(|a| a.name.to_lowercase());
     let names: Vec<&str> = playing.iter().map(|a| a.name.as_str()).collect();
@@ -1253,11 +1252,7 @@ fn screen_large(s: &State, l: &Look) -> El {
         );
     }
     let name = s.display().map_or("the screen".to_owned(), |d| short_display(&d.name));
-    let body = if sound {
-        ["Every window and app, with everything the Mac plays.", "Medio’s own window and sound are left out."]
-    } else {
-        ["Every window and app, without sound.", "Medio’s own window is left out."]
-    };
+    let body = [if sound { "Every window, with everything the Mac plays." } else { "Every window, without sound." }];
     large(l, "entire-screen", map, format!("Everything on {name}"), &body, None)
 }
 
@@ -1289,10 +1284,7 @@ fn area_large(s: &State, l: &Look) -> El {
     let Some((d, w, h)) = area_fit(s) else { return screen_large(s, l) };
     let part = d.area(s.area_of(d.id));
     let name = if s.displays.len() > 1 { short_display(&d.name) } else { "the screen".to_owned() };
-    let body = [
-        "Drag to draw the area; drag inside it to move it.",
-        if s.prefs.video.audio { "Only the area is recorded, with everything the Mac plays." } else { "Only the area is recorded, without sound." },
-    ];
+    let body = ["Drag to draw the area, or drag inside it to move it."];
     large(l, "screen-area", area_editor(s, l, d, w, h), format!("{} × {} of {name}", part.width, part.height), &body, None)
 }
 
@@ -2060,7 +2052,7 @@ const CHIP_MIN: f32 = 208.0;
 /// One row of chips: the least the grid shows before it scrolls.
 pub const CHIP_H: f32 = 48.0;
 
-fn audio_body(s: &State, l: &Look, compact: bool) -> El {
+fn audio_body(s: &State, l: &Look) -> El {
     let k = &l.k;
     match s.mode {
         Mode::EntireMac => everything(
@@ -2069,10 +2061,7 @@ fn audio_body(s: &State, l: &Look, compact: bool) -> El {
             &DISPLAY,
             "Everything your Mac plays".into(),
             // Says what the file gets, which follows the Channels setting.
-            format!(
-                "Every app mixed to {}, except Medio itself. Alerts and notification sounds are included.",
-                if s.prefs.audio.channels == Channels::Mono { "mono" } else { "stereo" }
-            ),
+            format!("Every app, mixed to {}, alerts included.", if s.prefs.audio.channels == Channels::Mono { "mono" } else { "stereo" }),
         ),
         Mode::Apps if s.apps.is_empty() => hint(l, "no-apps", "No app has opened audio yet. Play something and it appears here."),
         Mode::Apps => {
@@ -2094,16 +2083,8 @@ fn audio_body(s: &State, l: &Look, compact: bool) -> El {
                 .shrink()
                 .min_h(0.0)
                 .gap(10.0)
+                // What a pick takes in (every window, tab and helper process) the Apps button's help says.
                 .child(chip_grid(s, l, keys, chips.collect()))
-                // A short window gives the room to the chips; the Apps button's help says it too.
-                .children((!compact).then(|| {
-                    text("Every window, tab and helper process of an app is included. Pick several to mix them.")
-                        .key("apps-note")
-                        .font(k.ty.text_xsmall)
-                        .color(k.c.text_muted)
-                        .w_full()
-                        .wrap()
-                }))
         }
     }
 }
@@ -2334,11 +2315,7 @@ fn screen_body(s: &State, l: &Look, compact: bool) -> El {
             let name = s.display().map_or("the screen".to_owned(), |d| {
                 if s.displays.len() > 1 { short_display(&d.name) } else { "the screen".to_owned() }
             });
-            let body = if sound {
-                "Every window and app, with everything the Mac plays. Medio’s own window and sound are left out."
-            } else {
-                "Every window and app, without sound. Medio’s own window is left out."
-            };
+            let body = if sound { "Every window, with everything the Mac plays." } else { "Every window, without sound." };
             if s.display_missing() {
                 everything(l, "entire-screen", &WARNING, "The display you chose isn’t connected".into(), "Reconnect it, or choose another display to record.".into())
             } else if let Some(part) = s.region().filter(|_| s.area) {
@@ -2404,10 +2381,10 @@ fn screen_body(s: &State, l: &Look, compact: bool) -> El {
             // The video is cut to fit the picked windows, so say how big it comes out.
             let fitted = s.windows_rect().and(s.region()).map(|d| s.prefs.video.output_size(&d));
             let note = match (fitted, sound) {
-                (Some((w, h)), true) => format!("Only these apps’ windows and sound are recorded, in a {w} × {h} video that just fits them."),
-                (Some((w, h)), false) => format!("Only these apps’ windows are recorded, in a {w} × {h} video that just fits them."),
-                (None, true) => "Only these apps’ windows are recorded, with only their sound. Everything else is left out.".to_owned(),
-                (None, false) => "Only these apps’ windows are recorded. Everything else is left out.".to_owned(),
+                (Some((w, h)), true) => format!("Only their windows and sound, in a {w} × {h} video cut to fit them."),
+                (Some((w, h)), false) => format!("Only their windows, without sound, in a {w} × {h} video cut to fit them."),
+                (None, true) => "Only their windows and sound.".to_owned(),
+                (None, false) => "Only their windows, without sound.".to_owned(),
             };
             col()
                 .key("windows")
@@ -2525,29 +2502,6 @@ fn open_first(s: &State) -> Option<String> {
     }
 }
 
-/// The next take's source, as the scope's idle label says it.
-fn source_name(s: &State) -> String {
-    match s.mode {
-        Mode::EntireMac if s.prefs.kind == Kind::Screen => {
-            let name = s.display().map_or("Screen".to_owned(), |d| short_display(&d.name));
-            if s.area { format!("{name} Area") } else { name }
-        }
-        Mode::EntireMac => "Entire Mac".to_owned(),
-        Mode::Apps => {
-            let picked = s.picked_apps();
-            let mut names: Vec<&str> = picked.iter().map(|p| p.1.as_str()).collect();
-            // Picks whose windows have closed are still what Start looks for.
-            if names.is_empty() {
-                names = s.picked_closed().into_iter().map(|w| w.name.as_str()).collect();
-            }
-            crate::state::apps_label(&names).unwrap_or_else(|| "No app picked".into())
-        }
-    }
-}
-
-/// The idle readiness band's field: room for the flat line, not a stage.
-const IDLE_FIELD: f32 = 46.0;
-
 /// The sound keeps at least this much of the scope's width beside a screen's picture.
 const SOUND_MIN: f32 = 200.0;
 
@@ -2610,14 +2564,14 @@ pub fn live_scope_h(s: &State) -> f32 {
     if live_folds(s, field_h) { SCOPE_HEAD } else { SCOPE_HEAD + field_h + 8.0 }
 }
 
-fn scope(s: &State, l: &Look, folded: bool) -> El {
+/// The scope, while a take starts, runs or saves (`band_shows`): its state and any note in its
+/// head, the live levels under it, and a screen's live picture leading them.
+fn scope(s: &State, l: &Look) -> El {
     let k = &l.k;
-    let idle = matches!(s.rec, Rec::Idle);
-    let field_h = if idle { IDLE_FIELD } else { s.scope.height.get() };
+    let field_h = s.scope.height.get();
     let live = matches!(s.rec, Rec::Recording(_));
     let screen = s.prefs.kind == Kind::Screen;
     let dot = |c| el().size(7.0, 7.0).radius(3.5).fill(c);
-    let blocker = s.blocker();
     // Each badge comes with its words, so the status reads once, as one sentence.
     // The note is shown, and said in full, which a narrow scope can shorten.
     let (badge, said, note): (El, String, Option<(String, String, rune::Color)>) = match &s.rec {
@@ -2641,59 +2595,8 @@ fn scope(s: &State, l: &Look, folded: bool) -> El {
             let saving = format!("Saving “{title}”…");
             (row().child(text(saving.clone()).font(k.ty.small).color(k.c.text_muted)), saving, None)
         }
-        // Quitting, Record can't start: the band says so, as the menu bar and the caption do.
-        Rec::Idle if s.quitting => (
-            row().gap(7.0).center_y().child(dot(k.c.icon_muted)).child(text("Quitting…").font(k.ty.small_medium).color(k.c.text_muted)),
-            "Medio is quitting".to_owned(),
-            None,
-        ),
-        Rec::Idle => match &blocker {
-            // Calm: the banner, or the empty chips above, already say what to do.
-            Some(Blocker { kind, title, .. }) => (
-                row()
-                    .gap(7.0)
-                    .center_y()
-                    .child(
-                        icon(match kind { Block::Permission => &LOCK, Block::NoDisplay | Block::Away => &DISPLAY, Block::NoApp => &APPS }, 13.0)
-                            .color(k.c.icon_muted),
-                    )
-                    .child(text(title.to_string()).font(k.ty.small_medium).color(k.c.text_base)),
-                title.to_string(),
-                None,
-            ),
-            // Picked, but none has a window open in the last look: Start looks again, so it isn't
-            // blocked, but it isn't ready either, and nothing starts by itself when one opens.
-            // The card above says why and offers Remove, the caption under the button what to
-            // do, so the band only says what's missing; VoiceOver hears what to do with it.
-            None if let Some(open) = open_first(s) => (
-                row()
-                    .gap(7.0)
-                    .center_y()
-                    .child(dot(k.c.warning.icon))
-                    .child(text("No window open yet").font(k.ty.small_medium).color(k.c.text_base))
-                    .child(text(source_name(s)).font(k.ty.small).color(k.c.text_muted).min_w(0.0).truncate()),
-                format!("No window open yet, {}. {open}.", source_name(s)),
-                None,
-            ),
-            None => (
-                row()
-                    .gap(7.0)
-                    .center_y()
-                    .child(dot(k.c.success.icon))
-                    .child(text("Ready").font(k.ty.small_medium).color(k.c.text_base))
-                    // The picks under the chips already name the take's apps; VoiceOver still hears them.
-                    .children((!s.scope.summary.get()).then(|| text(source_name(s)).font(k.ty.small).color(k.c.text_muted))),
-                format!("Ready, {}", source_name(s)),
-                match (s.picked_away().as_slice(), s.picked_closed().as_slice()) {
-                    ([], []) => (screen && !s.prefs.video.audio).then(|| ("Sound is off".to_owned(), "Sound is off".to_owned(), k.c.text_muted)),
-                    ([one], []) => Some((format!("{} left out", one.name), format!("{} left out", one.name), k.c.warning.fg)),
-                    ([], [one]) => Some((format!("{} has no window", one.name), format!("{} has no window open", one.name), k.c.warning.fg)),
-                    ([], many) => Some((format!("{} picked apps have no window", many.len()), format!("{} picked apps have no window open", many.len()), k.c.warning.fg)),
-                    // Some on another display and some with no window: one count for both.
-                    (away, closed) => Some((format!("{} picked apps left out", away.len() + closed.len()), format!("{} picked apps left out", away.len() + closed.len()), k.c.warning.fg)),
-                },
-            ),
-        },
+        // Never shown at rest (`band_shows`).
+        Rec::Idle => (row(), String::new(), None),
     };
     let shown = if s.scope.covered.get() && live { 0.0 } else { 1.0 };
     let head = row()
@@ -2732,20 +2635,12 @@ fn scope(s: &State, l: &Look, folded: bool) -> El {
         _ => None,
     };
     let mute = session.is_some_and(|r| r.draft.video.is_some_and(|v| !v.sound));
-    if folded || live_folds(s, field_h) {
+    if live_folds(s, field_h) {
         return wrap.h(SCOPE_HEAD);
     }
 
     let color = if live { l.red } else { l.wave_rest };
-    // At rest the bars are a flat line through the middle of the band.
-    let bars = (0..SCOPE_BARS).map(|i| {
-        let bar = el().key(format!("bar-{i}")).radius(1.0).fill(color);
-        if idle {
-            bar.absolute(i as f32 * SCOPE_PITCH, ((field_h - 2.0) / 2.0).round()).size(SCOPE_BAR_W, 2.0)
-        } else {
-            bar.absolute(i as f32 * SCOPE_PITCH, 0.0).size(SCOPE_BAR_W, field_h).live_rect(&s.scope.bars[i])
-        }
-    });
+    let bars = (0..SCOPE_BARS).map(|i| el().key(format!("bar-{i}")).radius(1.0).fill(color).absolute(i as f32 * SCOPE_PITCH, 0.0).size(SCOPE_BAR_W, field_h).live_rect(&s.scope.bars[i]));
     let strip = el()
         .key("scope-strip")
         .pin(None, Some(0.0), Some(18.0), None)
@@ -2806,11 +2701,9 @@ fn scope(s: &State, l: &Look, folded: bool) -> El {
             ),
         };
     }
-    // At rest the line runs inset evenly from both sides; live, the oldest sound fades out on the
-    // left, briefly where the picture already leads.
+    // The oldest sound fades out on the left, briefly where the picture already leads.
     let field = el().key("scope-field").h(field_h).a11y_hidden();
     let field = match &picture {
-        _ if idle => field.pin(Some(18.0), Some(SCOPE_HEAD), Some(0.0), None).clip_rounded(0.0),
         Some((pw, _)) => field.pin(Some(14.0 + pw + 12.0), Some(SCOPE_HEAD), Some(0.0), None).clip_fade(48.0, 0.0, 0.0, 0.0),
         None => field.pin(Some(0.0), Some(SCOPE_HEAD), Some(0.0), None).clip_fade(160.0, 0.0, 0.0, 0.0),
     };
@@ -3390,26 +3283,11 @@ fn readout(s: &State, l: &Look, compact: bool, narrow: bool) -> El {
         // VoiceOver hears the lines as of this build, as the timer's description is.
         col().key("info-live").w_full().items_end().gap(2.0).role("group").label(s.scope.info_said()).child(line(0).a11y_hidden()).children(narrow.then(|| line(1).a11y_hidden()))
     } else {
-        // With the display gone there's no picture size to estimate from: only the room left.
-        // Under an hour of room at this quality, it says how long that is.
-        let rate = s.bytes_per_second();
-        let left = s.free_space().filter(|_| rate > 0.0).map(|f| f as f64 / rate / 60.0).filter(|m| *m < 60.0);
-        let free = s.free_space().map(|f| match left {
-            Some(m) if narrow => format!("{} free, ~{} min", format::rough_bytes(f), m.floor()),
-            Some(m) => format!("{} free, about {} min", format::rough_bytes(f), m.floor()),
-            None => format!("{} free", format::rough_bytes(f)),
-        });
         // The two facts stack where one line wouldn't fit the side whole: a narrow or middling
         // page, or a long pair ("About 386 GB an hour · 212 GB free, about 32 min").
-        let stacked = |one: &str| narrow || !s.scope.roomy.get() || one.chars().count() > 34;
-        let (line, spoken, stack) = match free {
-            Some(free) if s.prefs.kind == Kind::Screen && s.display_missing() => (free.clone(), free, false),
-            // Narrow, the estimate drops its "About"; VoiceOver still hears it whole.
-            free => {
-                let stack = stacked(&format::pair(&estimate_as(s, narrow), free.clone(), false));
-                (format::pair(&estimate_as(s, narrow), free.clone(), stack), format::pair(&estimate_as(s, false), free, false), stack)
-            }
-        };
+        let (line, spoken) = room_words(s, narrow);
+        let stack = narrow || !s.scope.roomy.get() || line.chars().count() > 34;
+        let line = if stack { line.replacen(" · ", "\n", 1) } else { line };
         let t = text(line).key("info").w_full().font(l.tnum(11.0, 400.0)).color(k.c.text_muted).align(Align::End);
         if stack { t.wrap() } else { fit(t) }.label(format::said(&spoken))
     };
@@ -3442,6 +3320,24 @@ fn readout(s: &State, l: &Look, compact: bool, narrow: bool) -> El {
         .child(side(info, true))
 }
 
+/// What a take costs at this quality and the room left where it goes, as shown and as said:
+/// "About 115 MB an hour · 212 GB free". Under an hour of room it says how long that is; with
+/// the display gone there's no picture to estimate from, only the room. Narrow, the estimate
+/// drops its "About", and VoiceOver still hears it whole.
+fn room_words(s: &State, narrow: bool) -> (String, String) {
+    let rate = s.bytes_per_second();
+    let left = s.free_space().filter(|_| rate > 0.0).map(|f| f as f64 / rate / 60.0).filter(|m| *m < 60.0);
+    let free = s.free_space().map(|f| match left {
+        Some(m) if narrow => format!("{} free, ~{} min", format::rough_bytes(f), m.floor()),
+        Some(m) => format!("{} free, about {} min", format::rough_bytes(f), m.floor()),
+        None => format!("{} free", format::rough_bytes(f)),
+    });
+    match free {
+        Some(free) if s.prefs.kind == Kind::Screen && s.display_missing() => (free.clone(), free),
+        free => (format::pair(&estimate_as(s, narrow), free.clone(), false), format::pair(&estimate_as(s, false), free, false)),
+    }
+}
+
 /// The timer's type size: smaller in the compact dock.
 pub fn timer_size(compact: bool) -> f32 {
     if compact { 36.0 } else { 48.0 }
@@ -3457,7 +3353,7 @@ pub fn readout_stacks(s: &State, width: f32, timer: f32) -> bool {
 /// Why Record is off while a quit is on its way.
 pub const QUIT_HOLD: &str = "Medio is quitting. Cancel Quit to start another recording.";
 
-fn button(s: &State, l: &Look, compact: bool) -> El {
+fn button(s: &State, l: &Look, compact: bool, narrow: bool) -> El {
     let k = &l.k;
     // A quit on its way would throw a new take away as it started: the button is off, and says
     // how to call the quit off.
@@ -3580,13 +3476,19 @@ fn button(s: &State, l: &Look, compact: bool) -> El {
             let hint = text(hint).font(k.ty.small).color(k.c.text_muted);
             if said { hint.a11y_hidden() } else { hint }
         });
+    // At rest, what a take costs and the room left go quietly under the caption; once a take
+    // runs, the readout over the button says them.
+    let room = matches!(s.rec, Rec::Idle).then(|| {
+        let (line, spoken) = room_words(s, narrow);
+        text(line).key("info").font(l.tnum(11.0, 400.0)).color(k.c.text_faint).align(Align::Center).wrap().label(format::said(&spoken))
+    });
     col()
         .key("record-control")
         .w_full()
         .items_center()
         .gap(if compact { 8.0 } else { 10.0 })
         .child(control)
-        .child(caption)
+        .child(col().items_center().gap(5.0).child(caption).children(room))
 }
 
 #[cfg(test)]

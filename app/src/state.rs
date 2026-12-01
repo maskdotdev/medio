@@ -1219,7 +1219,10 @@ pub struct State {
 }
 
 pub fn init() -> State {
-    let demo = rune::is_headless() || rune::extra_args().iter().any(|a| a == "--demo");
+    // A scene is sample data, with --demo or without: nothing it does reaches this Mac's Library
+    // index or settings, however the flags were read.
+    let scene = std::env::args().any(|a| a == "--scene" || a.starts_with("--scene="));
+    let demo = rune::is_headless() || scene || rune::extra_args().iter().any(|a| a == "--demo");
     // Scenes are deterministic: they start from the defaults, not this Mac's choices.
     let prefs = if demo { Prefs::default() } else { crate::prefs::load() };
     let remembered = if demo { Vec::new() } else { prefs.folders() };
@@ -1876,7 +1879,12 @@ impl State {
     fn roomed(&mut self, dir: PathBuf, free: Option<u64>, bytes: Option<u64>) -> bool {
         let asked = self.room_asked.iter().find(|(d, _)| *d == dir).map(|(_, at)| *at);
         self.room_asked.retain(|(d, _)| *d != dir);
-        let mut changed = self.room.insert(dir.clone(), free) != Some(free);
+        // Whether the Record page says it differently: the room in whole (or tenths of) GB, and
+        // the minutes left under an hour. Other apps write all the time, so the bytes change on
+        // nearly every read while what it says doesn't; the view reads the bytes as they are.
+        let rate = self.bytes_per_second();
+        let said = |f: Option<u64>| f.map(|f| (format::rough_bytes(f), (rate > 0.0).then(|| (f as f64 / rate / 60.0).floor()).filter(|m| *m < 60.0)));
+        let mut changed = self.room.insert(dir.clone(), free).is_none_or(|was| said(was) != said(free));
         if let Rec::Recording(session) = &mut self.rec && session.draft.path.parent() == Some(dir.as_path()) {
             let own = asked.is_some() && asked == session.asking;
             changed |= session.room_late != free.is_none() || session.free != free;
@@ -3331,9 +3339,7 @@ impl State {
         if self.demo {
             return;
         }
-        if let Ok(mut away) = self.engine.away.lock() {
-            *away = self.library.iter().filter(|r| r.gone.is_some()).cloned().collect();
-        }
+        self.engine.set_away(self.library.iter().filter(|r| r.gone.is_some()).cloned().collect());
     }
 
     /// "Recording stopped early" says what was saved and, while the take's file can't be had, why
@@ -4661,6 +4667,8 @@ impl State {
         }
         let Some(seconds) = self.library.iter().find(|r| r.id == id).map(|r| r.seconds) else { return };
         self.cancel_rename();
+        // File Info folds away while trimming, whose row of buttons takes its place.
+        self.facts_open = false;
         self.trim = Some(crate::trim::Trim::new(id, seconds));
         tx.focus("detail-wave", tx.by_keys() || tx.focus_visible());
     }
@@ -5080,8 +5088,10 @@ impl State {
             tx.wake_after(std::time::Duration::from_secs_f64(wait.clamp(0.004, 0.25)));
         }
         // The Record page says the room left where the next take goes, for either kind, read
-        // every 2 s off the UI thread, so switching kinds has it already.
-        if !self.demo && self.screen == Screen::Record && matches!(self.rec, Rec::Idle) {
+        // every 2 s off the UI thread, so switching kinds has it already. Only while the window
+        // shows: Rune wakes this once as it shows again, which reads it at once.
+        let seen = tx.window_visible();
+        if !self.demo && seen && self.screen == Screen::Record && matches!(self.rec, Rec::Idle) {
             if t - self.room_t >= 2.0 {
                 self.room_t = t;
                 for kind in [Kind::Audio, Kind::Screen] {
@@ -5092,8 +5102,8 @@ impl State {
         }
         // Screen › Area shows its display as it is: a picture taken off the UI thread about once
         // a second while the editor shows, and at once for a display just chosen. Never before
-        // the grant, which would make macOS prompt.
-        if self.screen == Screen::Record && self.screen_allowed == Some(true)
+        // the grant, which would make macOS prompt, nor while the window is hidden or covered.
+        if seen && self.screen == Screen::Record && self.screen_allowed == Some(true)
             && let Some((id, width)) = crate::ui::area_drawn(self) {
                 if self.area_asked.is_none_or(|(on, at)| on != id || t - at >= AREA_SHOT_EVERY) {
                     self.area_asked = Some((id, t));
@@ -5124,6 +5134,9 @@ impl State {
         // picked apps the display holds; Entire Screen's display map shows whose windows are where.
         let want = self.prefs.kind == Kind::Screen;
         self.engine.want_windows.store(want, Ordering::Release);
+        // Hidden with nothing recording, the apps' watch slows to every 5 s; showing again, or a
+        // take starting from the shortcut or the menu bar, wakes it at once.
+        self.engine.set_quiet(!seen && matches!(self.rec, Rec::Idle));
 
         // The rate the settings estimate, until a take has grown long enough to give its own.
         let draft_rate = self.bytes_per_second();
@@ -5288,7 +5301,14 @@ impl State {
             if p.player.is_playing() || p.player.is_seeking() {
                 tx.wake_after(std::time::Duration::from_millis(16));
             }
-            if (time - self.last_play_time).abs() > 1e-3 {
+            // Rebuilt only as what shows moves: the elapsed and remaining clocks' seconds, or the
+            // playhead by half a pixel on the widest waveform, a take's page's (1,280 pt at 2×).
+            // A long take moves less than that in a frame: a 4-minute one rebuilds about 11
+            // times a second rather than 60, an hour-long one once.
+            let length = self.library.iter().find(|r| r.id == p.id).map_or(0.0, |r| r.seconds);
+            let step = (length / 2560.0).max(1e-3);
+            let shown = |t: f64| ((t / step).floor(), t.floor(), (length - t).floor());
+            if shown(time) != shown(self.last_play_time) {
                 self.last_play_time = time;
                 changed = true;
             }

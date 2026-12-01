@@ -19,15 +19,9 @@ pub fn recent(s: &State) -> Vec<&Recording> {
     s.library.iter().filter(|r| today - format::local(r.created).day_number < RECENT_DAYS).take(RECENT).collect()
 }
 
-/// The selected row, marked at its leading edge, just inside where its ring is drawn: 2 × 14 pt,
-/// centred on its height. Its fill alone, barely off the sidebar's in Dark, doesn't show which row it is at a
-/// glance.
-fn marked(row: rune::El, h: f32, l: &Look) -> rune::El {
-    row.child(el().key("selected-mark").absolute(2.0, ((h - 14.0) / 2.0).round()).size(2.0, 14.0).radius(1.0).fill(l.mark).a11y_hidden())
-}
-
 pub fn view(s: &State, l: &Look) -> rune::El {
-    let k = &l.k;
+    // The sidebar's kit: its selected row's fill alone shows which page is open.
+    let k = &l.side;
     let recording_dot = || row().size(16.0, 16.0).center().child(l.pulse(el().size(8.0, 8.0).radius(4.0).fill(l.red), 1.4, 0.0, 0.35));
     let mut record = SidebarRow::new("Record")
         .icon(&RECORD)
@@ -104,7 +98,7 @@ pub fn view(s: &State, l: &Look) -> rune::El {
         // Arrowed to, its ring is drawn inside it, as the Library's rows draw theirs: a list's
         // rows draw none of their own.
         let row = row.build(k).focus_ring(2.0, -2.0, l.ring);
-        let row = if selected { marked(row.hover(rune::Color::TRANSPARENT), 44.0, l) } else { row };
+        let row = if selected { row.hover(rune::Color::TRANSPARENT) } else { row };
         row.key(format!("recent-{}", r.id))
             .label(said)
             .description(format::spoken(r.seconds))
@@ -115,7 +109,7 @@ pub fn view(s: &State, l: &Look) -> rune::El {
     // selected, the fill kept under the pointer, so the count beside it keeps its contrast.
     let place = |row: rune::El, selected: bool| {
         let row = row.focus_ring(2.0, -2.0, l.ring);
-        if selected { marked(row.hover(rune::Color::TRANSPARENT), 32.0, l) } else { row }
+        if selected { row.hover(rune::Color::TRANSPARENT) } else { row }
     };
     // Record, Library and the recent takes are one list, as Finder's sidebar is: one Tab stop
     // landing on the page that's open, Up and Down moving through them and opening each. The

@@ -86,20 +86,23 @@ pub fn toolbar(s: &State, r: &Recording, l: &Look) -> El {
         IconButton::new(glyph).variant(IconButtonVariant::GhostMuted).label(label.to_owned()).help(help.to_owned())
     };
     let gone = if away { tool(&REMOVE, "Remove from Library", "Remove it from the Library; nothing on disk changes (⌘⌫)") } else { tool(&TRASH, "Move to Trash", "Move to Trash (⌘⌫); ⌘Z puts it back") };
-    row()
-        .key("detail-tools")
-        .gap(4.0)
-        .center_y()
-        .role("toolbar")
-        .label("Recording")
-        .child(
-            tool(&SCISSORS, "Trim", if away { "Its file isn’t here to trim" } else if s.trimming(&r.id).is_some() { "Trimming: drag the yellow ends, or across a part to cut" } else { "Trim its ends, or cut parts out (⌘T)" })
-                .disabled(away || s.trimming(&r.id).is_some() || !s.can_trim(&r.id))
-                .on_press_tx(move |s: &mut State, tx| s.start_trim(&trim, tx))
-                .build(k)
-                .press_on_return()
-                .key("detail-trim"),
-        )
+    let tools = row().key("detail-tools").gap(4.0).center_y().role("toolbar").label("Recording");
+    // Trimming, the page is the trim, as Photos' Edit is: Cancel and Save end it, and the take's
+    // tools step aside till they do. Trim comes back focused if it was.
+    if s.trimming(&r.id).is_some() {
+        return tools;
+    }
+    // Trim says its name, as Photos' Edit does: it's what a take's page is most often for after
+    // playing it, and a pair of scissors alone reads as Cut. The rest stay icons, as Finder's.
+    let trim_button = Button::new("Trim")
+        .icon(&SCISSORS)
+        .variant(ButtonVariant::Neutral)
+        .help(if away { "Its file isn’t here to trim" } else { "Trim its ends, or cut parts out (⌘T)" })
+        .disabled(away || !s.can_trim(&r.id))
+        .on_press_tx(move |s: &mut State, tx| s.start_trim(&trim, tx))
+        .build(&l.page);
+    tools
+        .child(l.on_page(trim_button).press_on_return().key("detail-trim").mr(6.0))
         .child(
             tool(&COPY, "Copy File", if there { "Medio can’t read its file to copy it" } else if away { "Its file isn’t here to copy" } else { "Copy the file, to paste into Finder, Mail or Messages (⌘C)" })
                 .disabled(away)
@@ -867,7 +870,8 @@ pub fn view(s: &State, r: &Recording, l: &Look, handed: bool, cx: &mut Cx<State>
             row().size(52.0, 52.0).center().child(if playing { icon(&PAUSE, 20.0).color(k.c.page) } else { icon(&PLAY, 20.0).color(k.c.page) }),
         );
     // File Info, where the facts fold, sits at the transport's leading end: inside the player, so
-    // it's never below a toast, and after the transport in Tab order.
+    // it's never below a toast, and after the transport in Tab order. Not while trimming, which
+    // closes it: the row under the transport is the trim's.
     let transport = row()
         .key("transport")
         .w_full()
@@ -876,7 +880,7 @@ pub fn view(s: &State, r: &Recording, l: &Look, handed: bool, cx: &mut Cx<State>
         .child(skip(l, &BACK, "detail-back", "Back 15 seconds", "Back 15 seconds (⇧←)", move |s| s.skip(&back, -SKIP)))
         .child(play_button)
         .child(skip(l, &FORWARD, "detail-forward", "Forward 15 seconds", "Forward 15 seconds (⇧→)", move |s| s.skip(&fwd, SKIP)))
-        .children(folded.then(|| facts_toggle(s, l)));
+        .children((folded && trim.is_none()).then(|| facts_toggle(s, l)));
 
     let mut player = l.card().key("player").px(20.0).pt(if r.is_video() { 20.0 } else { 26.0 }).pb(18.0).gap(10.0);
     if r.is_video() {

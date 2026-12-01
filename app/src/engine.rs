@@ -425,9 +425,13 @@ pub struct Engine {
     prefs_sent: u64,
     /// Set while the Record page lists windows for an app-only screen recording.
     pub want_windows: Arc<AtomicBool>,
+    /// Whether nothing needs the apps' list soon: the window hidden and no take under way. The
+    /// watch looks every 5 s then, rather than 1.5 s, and at once as it ends ([`Engine::set_quiet`]).
+    quiet: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
     /// The takes whose files aren't where they were saved, looked for again every 2 s, so one
-    /// whose disk is connected again comes back by itself.
-    pub away: Arc<std::sync::Mutex<Vec<Recording>>>,
+    /// whose disk is connected again comes back by itself. Its condvar wakes the watch, which
+    /// sleeps while there are none ([`Engine::set_away`]).
+    away: Arc<(std::sync::Mutex<Vec<Recording>>, std::sync::Condvar)>,
     /// Takes whose file a check is looking at now ([`Engine::check`]): one look at a time each.
     checking: Checking,
     /// The looks at files chosen for takes ([`Engine::locate`]) numbered so far.
@@ -466,7 +470,8 @@ impl Engine {
             prefs_saver: None,
             prefs_sent: 0,
             want_windows: Arc::new(AtomicBool::new(false)),
-            away: Arc::new(std::sync::Mutex::new(Vec::new())),
+            quiet: Arc::default(),
+            away: Arc::default(),
             checking: Arc::default(),
             looks: Arc::default(),
             wanted: Arc::default(),
@@ -493,11 +498,30 @@ impl Engine {
         self.rx.try_iter().collect()
     }
 
-    /// Every 1.5 s: lists apps and displays, checks both permissions and,
+    /// Whether nothing needs the apps' list soon ([`Engine::quiet`]): said every poll, woken only
+    /// as it changes.
+    pub fn set_quiet(&self, quiet: bool) {
+        let (lock, woken) = &*self.quiet;
+        if let Ok(mut q) = lock.lock() && *q != quiet {
+            *q = quiet;
+            woken.notify_all();
+        }
+    }
+
+    /// The takes whose files aren't where they were saved, for the away watch to look for.
+    pub fn set_away(&self, takes: Vec<Recording>) {
+        let (lock, woken) = &*self.away;
+        if let Ok(mut away) = lock.lock() {
+            *away = takes;
+            woken.notify_all();
+        }
+    }
+
+    /// Every 1.5 s (5 s while quiet): lists apps and displays, checks both permissions and,
     /// while asked, the windows on screen. Posts only changes.
     pub fn watch_apps(&self) {
         let post = self.post();
-        let want_windows = self.want_windows.clone();
+        let (want_windows, quiet) = (self.want_windows.clone(), self.quiet.clone());
         spawn("medio-apps", move || {
             let (mut apps, mut permission, mut screen, mut windows) = (None, None, None, None);
             loop {
@@ -524,7 +548,16 @@ impl Engine {
                         windows = Some(now.clone());
                         post.send(Msg::Windows(now));
                     }
-                std::thread::sleep(Duration::from_millis(1500));
+                // Nothing needs it soon: the next look in 5 s, or as soon as something does. The
+                // lock is let go before any wait: the UI thread says how quiet it is every poll.
+                let (lock, woken) = &*quiet;
+                if lock.lock().is_ok_and(|q| *q) {
+                    if let Ok(q) = lock.lock() {
+                        drop(woken.wait_timeout_while(q, Duration::from_secs(5), |q| *q));
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(1500));
+                }
             }
         });
         // Away takes are checked off this thread, each on one of its own, no more than four at a
@@ -549,7 +582,18 @@ impl Engine {
             let looks: Arc<std::sync::Mutex<HashMap<(String, PathBuf), Look>>> = Arc::default();
             loop {
                 std::thread::sleep(Duration::from_millis(250));
-                let takes = away.lock().map(|a| a.clone()).unwrap_or_default();
+                let takes = {
+                    let (lock, woken) = &*away;
+                    let list = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    // No take away and no look going on: it waits for one to go away, not on a
+                    // clock. The UI thread takes only this lock, never the looks'.
+                    let list = if list.is_empty() && looks.lock().is_ok_and(|l| l.is_empty()) {
+                        woken.wait_while(list, |a| a.is_empty()).unwrap_or_else(|e| e.into_inner())
+                    } else {
+                        list
+                    };
+                    list.clone()
+                };
                 let Ok(mut all) = looks.lock() else { return };
                 // Slow: said holding the looks, so what the look finds comes after.
                 for ((id, path), look) in all.iter_mut() {

@@ -28,3 +28,12 @@ accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "0aa
 
 [profile.dev.package."*"]
 opt-level = 2
+
+# The app as installed: one codegen unit, fat LTO and no symbols take it from 40 to 27 MB, for a
+# quicker first launch after each update, at no measured cost to speed. A clean build takes about
+# 3 minutes; `scripts/bundle.sh --debug` skips it. Panics still unwind: Rune catches them at its
+# macOS callbacks, where an abort would take the app down.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true

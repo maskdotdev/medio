@@ -61,9 +61,6 @@ pub struct Look {
     pub wave_played: Color,
     /// The keyboard focus ring, 3:1 on every surface: see [`ring`].
     pub ring: Color,
-    /// The sidebar's selected row's mark, at its leading edge: 7.5:1 on its fill in Dark, where
-    /// the fill alone is barely off the sidebar's, and 4.9:1 in Light.
-    pub mark: Color,
     /// A text field's edge at rest, where its fill alone matches what's around it, as Search's
     /// does the toolbar's: 3.8:1 there in Dark, 3.3:1 in Light. Focus draws its ring past it.
     pub field_edge: Color,
@@ -79,6 +76,10 @@ pub struct Look {
     /// The kit for buttons on the page's own background, where in dark mode a neutral button's
     /// fill is the page's colour: there it takes white 7%. Pair with [`Look::on_page`].
     pub page: Kit,
+    /// The kit for the sidebar, whose selected row's fill shows which page is open as Finder's
+    /// does: white 9% in Dark, where the kit's 3% is barely off the sidebar's, so its smaller
+    /// words keep 4.7:1. Light keeps the kit's.
+    pub side: Kit,
 }
 
 /// The folder alert's button, naming the folder it fixes.
@@ -131,10 +132,12 @@ impl Look {
         let mut float = k.clone();
         let mut switch = k.clone();
         let mut page = k.clone();
+        let mut side = k.clone();
         // The selected segment's edge carries its state at 3:1 or more (against its own fill in
         // Dark, the track in Light), so the choice reads without the fill's slight lift.
         seg.c.border_strong = if dark { srgb(0x82, 0x88, 0x91) } else { srgb(0x66, 0x70, 0x7a) };
         if dark {
+            side.c.pressed = Color::WHITE.alpha(0.09);
             page.c.bg_button_neutral = srgb(0x2c, 0x2d, 0x30);
             seg.c.bg_base = srgb(0x34, 0x35, 0x3b);
             float.c.layer_01 = srgb(0x2a, 0x2b, 0x30);
@@ -167,7 +170,6 @@ impl Look {
             meter_edge: if dark { srgb(0x66, 0x69, 0x70) } else { srgb(0x8f, 0x92, 0x99) },
             wave_played: k.c.text_base,
             ring: ring(dark, accent),
-            mark: if dark { srgb(0xa4, 0xab, 0xb5) } else { srgb(0x53, 0x59, 0x62) },
             field_edge: if dark { srgb(0x74, 0x77, 0x80) } else { srgb(0x8a, 0x8f, 0x97) },
             calm,
             dark,
@@ -175,6 +177,7 @@ impl Look {
             float,
             switch,
             page,
+            side,
             k,
         }
     }
@@ -1611,11 +1614,11 @@ fn says(s: &State, n: &Notice, compact: bool) -> bool {
 /// elsewhere centred at the window's foot. None where there's none, or the Library shows it in its
 /// page. Its words opened with Details, it grows up from where it stood, so Details stays under
 /// the pointer.
-fn place_toast(s: &State, l: &Look, cx: &Cx<State>, shown: Option<(&Notice, Shown)>, compact: bool) -> Option<El> {
+fn place_toast(s: &State, l: &Look, cx: &Cx<State>, shown: Option<(&Notice, Shown)>) -> Option<El> {
     *s.scope.toggle_toast.borrow_mut() = None;
     s.scope.toast.set(None);
-    // Whether Record's band stands in the middle: in Apps at rest on a short window it gives way.
-    let band = !(s.mode == crate::state::Mode::Apps && compact && matches!(s.rec, Rec::Idle));
+    // Whether Record's band stands in the middle: only while a take is under way.
+    let band = record::band_shows(s);
     // The Library shows a standing alert in the page, above its rows.
     let in_page = s.screen == Screen::Library && shown.is_some_and(|(_, w)| w != Shown::Passing);
     let Some((n, which)) = shown.filter(|_| !in_page) else {
@@ -1765,8 +1768,13 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         scope_fit = Some(middle.map_or(crate::state::SCOPE_H, |m| record::scope_height(m)));
         s.scope.narrow.set(narrow);
         s.scope.roomy.set(cx.layout_with("page", |r| r[2] >= record::PEAKS_FROM).unwrap_or(true));
-        // The readout's width is its column's in either form, and the timer's its own text's.
-        let readout = cx.layout_with("readout", |r| r[2]).zip(cx.layout_with("timer", |r| r[2]));
+        // The readout's width is its column's in either form, and the timer's its own text's. At
+        // rest there's no readout to measure: the dock's column, and the timer as a take starts,
+        // so the first view of a take already knows its form.
+        let readout = cx.layout_with("readout", |r| r[2]).zip(cx.layout_with("timer", |r| r[2])).or_else(|| {
+            let column = cx.layout_with("record-dock", |r| (r[2] - 56.0).min(COLUMN))?;
+            Some((column, rune::text::measure(&crate::format::timer(0.0), &[], l.tnum(record::timer_size(s.scope.compact.get()), 300.0), None).0))
+        });
         // The card's 14 pt padding each side, and the 16 pt gap after the switch.
         let (card, mode) = (cx.layout_with("source", |r| r[2]), cx.layout_with("mode", |r| r[2]));
         s.scope.beside_mode.set(card.zip(mode).map_or(f32::MAX, |(c, m)| c - 28.0 - m - 16.0));
@@ -1861,11 +1869,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             // Closed: opened, its words rise over the card rather than move it.
             let need = notice_heights(s, n, &l, cx, false).0.ceil() + 16.0;
             // No take: from the source card's foot, 10 pt over the middle. A take: from its foot,
-            // over the middle's 12 pt gap; under the slot, the middle's 6 pt padding. Where Apps
-            // mode's compact dock has no band, nothing follows the card but the slot, so there's
-            // no gap until there is one: a toast that needs more room than the padding leaves gets
-            // its slot, if an empty one.
-            let band = !(s.mode == crate::state::Mode::Apps && compact && matches!(s.rec, Rec::Idle));
+            // over the middle's 12 pt gap; under the slot, the middle's 6 pt padding. At rest
+            // there's no band, so nothing follows the card but the slot, and there's no gap until
+            // there is one: a toast that needs more room than the padding leaves gets its slot,
+            // if an empty one.
+            let band = record::band_shows(s);
             let take = match need - 12.0 - 6.0 - under {
                 h if !band && need - 6.0 - under > 0.0 => h.max(f32::MIN_POSITIVE),
                 h => h.max(0.0),
@@ -1938,7 +1946,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Where the toolbar can't show it, the page keeps it.
     let handed = out_of_sight && (room >= 96.0 || aside >= 96.0);
     let (title, trailing, body) = match &s.screen {
-        Screen::Record => ("Record".to_owned(), record::toolbar(s, &l, &mut layer), record::view(s, &l, compact, narrow, place_toast(s, &l, cx, shown, compact))),
+        Screen::Record => ("Record".to_owned(), record::toolbar(s, &l, &mut layer), record::view(s, &l, compact, narrow, place_toast(s, &l, cx, shown))),
         Screen::Library => ("Library".to_owned(), library::toolbar(s, &l, narrow), library::view(s, &l, narrow, cx)),
         Screen::Detail(_) => match s.recording() {
             Some(r) => (String::new(), detail::toolbar(s, r, &l), detail::view(s, r, &l, handed, cx)),
@@ -2034,7 +2042,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 
     // The Library shows a standing alert in the page, above its rows; Record's toast went into
     // its page, built before it.
-    if s.screen != Screen::Record && let Some(toast) = place_toast(s, &l, cx, shown, compact) {
+    if s.screen != Screen::Record && let Some(toast) = place_toast(s, &l, cx, shown) {
         layer.push(toast);
     } else if s.screen == Screen::Record && s.clock < s.entered_record + 0.5 {
         // Just come to Record, the region over the page left stays a moment, empty, with its
