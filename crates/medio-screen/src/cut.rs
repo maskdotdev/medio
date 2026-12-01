@@ -8,15 +8,18 @@
 //!
 //! A part at another speed can't be copied, so a take with one is read and encoded again, whole:
 //! the picture in the codec, size and frame rate it has, the sound in its own format (AAC,
-//! Apple Lossless or PCM), and at its own pitch at any speed. A WAV is written by Audio Toolbox,
-//! as the recorder writes one: AVAssetWriter won't write a WAV of float samples, which Medio
-//! records.
+//! Apple Lossless or PCM), and at its own pitch at any speed. The sound is read a part at a time,
+//! as [`Sounds`] tells: a part at its own speed sample for sample, and one at another speed played
+//! at it by Audio Toolbox's time-pitch unit, not AVFoundation's, which drops moments of sound. A
+//! WAV is written by Audio Toolbox, as the recorder writes one: AVAssetWriter won't write a WAV of
+//! float samples, which Medio records.
 //!
 //! A take made smaller is encoded again the same way, its picture scaled down or at less detail
 //! as [`Shrink`] plans. One made to fit under a size that comes out over it is made again, at a
 //! rate as much lower. A sound made smaller is written as Apple Lossless or AAC, and at a lower
 //! sample rate where it's asked for.
 
+use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::Path;
 use std::ptr::{self, NonNull};
@@ -31,24 +34,29 @@ use objc2::AllocAnyThread;
 use objc2_av_foundation::{
     AVAsset, AVAssetExportPresetPassthrough, AVAssetExportSession, AVAssetExportSessionStatus, AVAssetReader,
     AVAssetReaderAudioMixOutput, AVAssetReaderOutput, AVAssetReaderStatus, AVAssetReaderVideoCompositionOutput,
-    AVAssetTrack, AVAssetWriter, AVAssetWriterInput, AVAssetWriterStatus, AVAudioTimePitchAlgorithmSpectral,
-    AVFileType, AVFileTypeMPEG4, AVFileTypeQuickTimeMovie, AVFileTypeWAVE, AVMediaTypeAudio, AVMediaTypeVideo,
+    AVAssetTrack, AVAssetWriter, AVAssetWriterInput, AVAssetWriterStatus, AVFileType, AVFileTypeMPEG4, AVFileTypeQuickTimeMovie, AVFileTypeWAVE, AVMediaTypeAudio, AVMediaTypeVideo,
     AVMutableComposition, AVMutableVideoComposition, AVURLAsset, AVVideoColorPrimaries_ITU_R_709_2,
     AVVideoTransferFunction_ITU_R_709_2, AVVideoYCbCrMatrix_ITU_R_709_2,
 };
 use objc2_audio_toolbox::{
-    ExtAudioFileCreateWithURL, ExtAudioFileDispose, ExtAudioFileRef, ExtAudioFileSetProperty, ExtAudioFileWrite,
-    kAudioFileWAVEType, kExtAudioFileProperty_ClientDataFormat,
+    AURenderCallbackStruct, AudioComponentDescription, AudioComponentFindNext, AudioComponentInstanceDispose,
+    AudioComponentInstanceNew, AudioUnit, AudioUnitGetProperty, AudioUnitInitialize, AudioUnitRender,
+    AudioUnitRenderActionFlags, AudioUnitSetParameter, AudioUnitSetProperty, AudioUnitUninitialize, ExtAudioFileCreateWithURL,
+    ExtAudioFileDispose, ExtAudioFileRef, ExtAudioFileSetProperty, ExtAudioFileWrite, kAudioFileWAVEType,
+    kAudioUnitManufacturer_Apple, kAudioUnitProperty_Latency, kAudioUnitProperty_MaximumFramesPerSlice,
+    kAudioUnitProperty_SetRenderCallback, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Global, kAudioUnitScope_Input,
+    kAudioUnitScope_Output, kAudioUnitSubType_NewTimePitch, kAudioUnitType_FormatConverter, kExtAudioFileProperty_ClientDataFormat,
+    kNewTimePitchParam_Rate,
 };
 use objc2_core_audio_types::{
-    AudioBuffer, AudioBufferList, AudioStreamBasicDescription, kAudioFormatAppleLossless, kAudioFormatFlagIsFloat,
-    kAudioFormatFlagIsPacked, kAudioFormatFlagIsSignedInteger, kAudioFormatFlagsNativeFloatPacked,
-    kAudioFormatLinearPCM, kAudioFormatMPEG4AAC,
+    AudioBuffer, AudioBufferList, AudioStreamBasicDescription, AudioTimeStamp, AudioTimeStampFlags, kAudioFormatAppleLossless,
+    kAudioFormatFlagIsFloat, kAudioFormatFlagIsNonInterleaved, kAudioFormatFlagIsPacked, kAudioFormatFlagIsSignedInteger,
+    kAudioFormatFlagsNativeFloatPacked, kAudioFormatLinearPCM, kAudioFormatMPEG4AAC,
 };
-use objc2_core_foundation::{CFRetained, CFString, CFURL};
+use objc2_core_foundation::{CFRange, CFRetained, CFString, CFURL};
 use objc2_core_media::{
-    CMAudioFormatDescriptionGetStreamBasicDescription, CMFormatDescription, CMTime, CMTimeRange,
-    kCMPersistentTrackID_Invalid,
+    CMAudioFormatDescriptionGetStreamBasicDescription, CMAudioSampleBufferCreateReadyWithPacketDescriptions, CMBlockBuffer,
+    CMFormatDescription, CMSampleBuffer, CMTime, CMTimeRange, kCMBlockBufferAssureMemoryNowFlag, kCMPersistentTrackID_Invalid,
 };
 use objc2_core_video::{kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange};
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSMutableDictionary, NSNumber, NSString, NSURL};
@@ -98,32 +106,23 @@ pub fn cut(from: &Path, to: &Path, parts: &[Part], how: Reencode, mut progress: 
     let (source, dest) = (url(from)?, url(to)?);
     // SAFETY: no options; the asset is read only through AVFoundation's own calls, which wait for it.
     let asset: Retained<AVAsset> = Retained::into_super(unsafe { AVURLAsset::URLAssetWithURL_options(&source, None) });
-    let composition = unsafe { AVMutableComposition::composition() };
+    let mut spans = Vec::with_capacity(parts.len());
     let mut at = 0i64;
     for part in parts {
-        let (start, end) = (ticks(part.start), ticks(part.end));
-        let range = CMTimeRange { start: time(start), duration: time(end - start) };
-        // SAFETY: an asset from a file URL, and a composition nothing has started reading.
-        unsafe { composition.insertTimeRange_ofAsset_atTime_error(range, &asset, time(at)) }
-            .map_err(|e| Error::new(ACTION, e.localizedDescription().to_string()))?;
-        let mut length = end - start;
-        if part.retimed() {
-            let scaled = ((length as f64) / part.rate).round().max(1.0) as i64;
-            // SAFETY: the range just inserted, in the composition's own time.
-            unsafe { composition.scaleTimeRange_toDuration(CMTimeRange { start: time(at), duration: time(length) }, time(scaled)) };
-            length = scaled;
-        }
-        at += length;
+        let span = Span::new(ticks(part.start), ticks(part.end), part.rate, at);
+        at += span.len;
+        spans.push(span);
     }
+    let composition = compose(&asset, &spans)?;
     let copied = !parts.iter().any(Part::retimed) && how.shrink.is_none();
     let (mut asked, mut refits) = (how, 0);
     let plan = loop {
         let made = if copied {
             copy(&composition, &dest, kind, &mut progress).map(|()| None)
         } else if wave {
-            wav(&asset, &composition, to, at, &mut progress).map(|()| None)
+            wav(&asset, &spans, to, at, &mut progress).map(|()| None)
         } else {
-            encode(&asset, &composition, &dest, kind, at, asked, &mut progress)
+            encode(&asset, &composition, &spans, &dest, kind, at, asked, &mut progress)
         };
         let plan = match made {
             Ok(plan) => plan,
@@ -149,6 +148,50 @@ pub fn cut(from: &Path, to: &Path, parts: &[Part], how: Reencode, mut progress: 
     progress(1.0);
     let seconds = crate::playable(to).ok_or(Error::new(ACTION, "the new file doesn’t play"))?;
     Ok(Made { seconds, plan })
+}
+
+/// A part of the take, in ticks: where it is in the take, and where it plays in the new file and
+/// for how long, at its speed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Span {
+    from: i64,
+    to: i64,
+    rate: f64,
+    at: i64,
+    len: i64,
+}
+
+impl Span {
+    fn new(from: i64, to: i64, rate: f64, at: i64) -> Self {
+        let mut span = Span { from, to, rate, at, len: to - from };
+        if span.retimed() {
+            span.len = ((span.len as f64) / rate).round().max(1.0) as i64;
+        }
+        span
+    }
+
+    /// Whether it plays at another speed, as [`Part::retimed`] says.
+    fn retimed(&self) -> bool {
+        Part { start: 0.0, end: 1.0, rate: self.rate }.retimed()
+    }
+}
+
+/// A composition of `asset`'s `spans`, each where it plays and at its speed.
+#[allow(deprecated)]
+fn compose(asset: &AVAsset, spans: &[Span]) -> Result<Retained<AVMutableComposition>> {
+    let composition = unsafe { AVMutableComposition::composition() };
+    for span in spans {
+        let range = CMTimeRange { start: time(span.from), duration: time(span.to - span.from) };
+        // SAFETY: an asset from a file URL, and a composition nothing has started reading.
+        unsafe { composition.insertTimeRange_ofAsset_atTime_error(range, asset, time(span.at)) }
+            .map_err(|e| Error::new(ACTION, e.localizedDescription().to_string()))?;
+        if span.retimed() {
+            let inserted = CMTimeRange { start: time(span.at), duration: time(span.to - span.from) };
+            // SAFETY: the range just inserted, in the composition's own time.
+            unsafe { composition.scaleTimeRange_toDuration(inserted, time(span.len)) };
+        }
+    }
+    Ok(composition)
 }
 
 /// A size in megabytes, as Finder counts them: to a tenth under 10.
@@ -192,22 +235,31 @@ fn copy(composition: &AVMutableComposition, dest: &NSURL, kind: &AVFileType, pro
     }
 }
 
-/// One kind of media being read from the composition and written to the new file.
-struct Lane {
-    output: Retained<AVAssetReaderOutput>,
+/// One kind of media being read and written to the new file.
+struct Lane<'a> {
+    feed: Feed<'a>,
     input: Retained<AVAssetWriterInput>,
     /// How far into the new file it has written, in seconds.
     reached: f64,
     done: bool,
 }
 
-/// Reads the composition, its parts at their speeds, and encodes it into `dest` the way
-/// `source` is encoded, or smaller as `how` says, and says how its picture was encoded. `ticks`
-/// is how long the composition plays.
-#[allow(deprecated)]
+/// Where a lane's media comes from.
+enum Feed<'a> {
+    /// The picture, read from the whole composition.
+    Picture(Retained<AVAssetReaderOutput>),
+    /// The sound, a part at a time.
+    Sound(Sounds<'a>),
+}
+
+/// Reads the composition of `spans`, its parts at their speeds, and encodes it into `dest` the
+/// way `source` is encoded, or smaller as `how` says, and says how its picture was encoded.
+/// `ticks` is how long the composition plays.
+#[allow(deprecated, clippy::too_many_arguments)]
 fn encode(
     source: &AVAsset,
     composition: &AVMutableComposition,
+    spans: &[Span],
     dest: &NSURL,
     kind: &AVFileType,
     ticks: i64,
@@ -272,8 +324,12 @@ fn encode(
         if !unsafe { writer.canApplyOutputSettings_forMediaType(Some(&out), video_type) } {
             return Err(Error::new(ACTION, format!("this Mac can’t encode {} at {}×{}", plan.codec.label(), plan.width, plan.height)));
         }
+        if !unsafe { reader.canAddOutput(&output) } {
+            return Err(Error::new(ACTION, "the picture can’t be read"));
+        }
+        unsafe { reader.addOutput(&output) };
         let input = unsafe { AVAssetWriterInput::initWithMediaType_outputSettings(AVAssetWriterInput::alloc(), video_type, Some(&out)) };
-        lanes.push(lane(&reader, &writer, Retained::into_super(output), input, "picture")?);
+        lanes.push(lane(&writer, Feed::Picture(Retained::into_super(output)), input, "picture")?);
         planned = Some(plan);
     }
 
@@ -292,36 +348,40 @@ fn encode(
         // written.
         let rate = own_rate(&format).min(top);
         let rate = if matches!(to, Some(Written::Aac(_))) { rate.min(48_000.0) } else { rate };
-        let output = sound_output(&sounds, rate, channels as u32)?;
         let out = sound_settings(&format, rate, channels, unsafe { track.estimatedDataRate() }, to);
         if !unsafe { writer.canApplyOutputSettings_forMediaType(Some(&out), audio_type) } {
             return Err(Error::new(ACTION, "the sound’s format can’t be written again"));
         }
         let input = unsafe { AVAssetWriterInput::initWithMediaType_outputSettings(AVAssetWriterInput::alloc(), audio_type, Some(&out)) };
-        lanes.push(lane(&reader, &writer, Retained::into_super(output), input, "sound")?);
+        let sound = Sounds::new(source, spans, rate, channels as u32);
+        lanes.push(lane(&writer, Feed::Sound(sound), input, "sound")?);
     }
 
     if lanes.is_empty() {
         return Err(Error::new(ACTION, "it has no picture or sound to keep"));
     }
-    // Keeping the pitch at another speed rings on a little past the end: the file ends where the
-    // parts do.
-    let whole = CMTimeRange { start: time(0), duration: time(ticks) };
-    unsafe { reader.setTimeRange(whole) };
-    if !unsafe { reader.startReading() } {
-        return Err(Error::new(ACTION, said(unsafe { reader.error() }).unwrap_or_else(|| "macOS can’t read it".into())));
+    // The reader reads the picture; the sound reads itself, a part at a time.
+    let pictured = lanes.iter().any(|l| matches!(l.feed, Feed::Picture(_)));
+    if pictured {
+        unsafe { reader.setTimeRange(CMTimeRange { start: time(0), duration: time(ticks) }) };
+        if !unsafe { reader.startReading() } {
+            return Err(Error::new(ACTION, said(unsafe { reader.error() }).unwrap_or_else(|| "macOS can’t read it".into())));
+        }
     }
+    let halt = || unsafe {
+        if pictured {
+            reader.cancelReading();
+        }
+        writer.cancelWriting();
+    };
     if !unsafe { writer.startWriting() } {
-        unsafe { reader.cancelReading() };
+        halt();
         return Err(Error::new(ACTION, said(unsafe { writer.error() }).unwrap_or_else(|| "macOS can’t write it".into())));
     }
     unsafe { writer.startSessionAtSourceTime(time(0)) };
 
     let stop = |why: &str| {
-        unsafe {
-            reader.cancelReading();
-            writer.cancelWriting();
-        }
+        halt();
         let message = said(unsafe { writer.error() }).or_else(|| said(unsafe { reader.error() }));
         Error::new(ACTION, message.unwrap_or_else(|| why.into()))
     };
@@ -332,8 +392,12 @@ fn encode(
             // The writer says when it has enough of one kind and wants the other, to interleave.
             while unsafe { lane.input.isReadyForMoreMediaData() } {
                 busy = true;
-                let Some(sample) = (unsafe { lane.output.copyNextSampleBuffer() }) else {
-                    if unsafe { reader.status() } == AVAssetReaderStatus::Failed {
+                let next = match &mut lane.feed {
+                    Feed::Picture(output) => unsafe { output.copyNextSampleBuffer() },
+                    Feed::Sound(sound) => sound.next().inspect_err(|_| halt())?,
+                };
+                let Some(sample) = next else {
+                    if pictured && unsafe { reader.status() } == AVAssetReaderStatus::Failed {
                         return Err(stop("macOS couldn’t read it"));
                     }
                     unsafe { lane.input.markAsFinished() };
@@ -341,8 +405,7 @@ fn encode(
                     break;
                 };
                 let (at, lasts) = unsafe { (sample.presentation_time_stamp(), sample.duration()) };
-                // Silence the pitch keeping rings on with past the end, in a file with no edit
-                // list to end it.
+                // Nothing past the end, in a file with no edit list to end it.
                 if seconds(at) >= length - 1e-4 {
                     continue;
                 }
@@ -385,94 +448,336 @@ fn encode(
     }
 }
 
-/// Adds a reader output and a writer input that pass one kind of media between them.
-fn lane(
-    reader: &AVAssetReader,
-    writer: &AVAssetWriter,
-    output: Retained<AVAssetReaderOutput>,
-    input: Retained<AVAssetWriterInput>,
-    what: &str,
-) -> Result<Lane> {
+/// A lane that writes what `feed` gives to the new file through `input`.
+fn lane<'a>(writer: &AVAssetWriter, feed: Feed<'a>, input: Retained<AVAssetWriterInput>, what: &str) -> Result<Lane<'a>> {
     unsafe { input.setExpectsMediaDataInRealTime(false) };
-    if !unsafe { reader.canAddOutput(&output) } {
-        return Err(Error::new(ACTION, format!("the {what} can’t be read")));
-    }
     if !unsafe { writer.canAddInput(&input) } {
         return Err(Error::new(ACTION, format!("the {what} can’t be written")));
     }
-    unsafe {
-        reader.addOutput(&output);
-        writer.addInput(&input);
-    }
-    Ok(Lane { output, input, reached: 0.0, done: false })
+    unsafe { writer.addInput(&input) };
+    Ok(Lane { feed, input, reached: 0.0, done: false })
 }
 
-/// Reads the composition's sound, its parts at their speeds, into a WAV at `to` in the PCM
+/// Reads the sound of `source`'s `spans`, each at its speed, into a WAV at `to` in the PCM
 /// `source` has. Audio Toolbox writes it, as the recorder does: AVAssetWriter won't write a WAV
-/// of float samples. `ticks` is how long the composition plays.
+/// of float samples. `ticks` is how long the parts play.
 #[allow(deprecated)]
-fn wav(source: &AVAsset, composition: &AVMutableComposition, to: &Path, ticks: i64, progress: &mut impl FnMut(f32)) -> Result<()> {
+fn wav(source: &AVAsset, spans: &[Span], to: &Path, ticks: i64, progress: &mut impl FnMut(f32)) -> Result<()> {
     let audio_type = key(unsafe { AVMediaTypeAudio }, "audio")?;
-    let sounds = tracks(&*unsafe { composition.tracksWithMediaType(audio_type) });
-    let track = unsafe { source.tracksWithMediaType(audio_type) }
-        .firstObject()
-        .filter(|_| !sounds.is_empty())
-        .ok_or(Error::new(ACTION, "it has no sound to keep"))?;
+    let track = unsafe { source.tracksWithMediaType(audio_type) }.firstObject().ok_or(Error::new(ACTION, "it has no sound to keep"))?;
     let format = stream(&track).ok_or(Error::new(ACTION, "the sound’s format can’t be read"))?;
     let (rate, channels) = (own_rate(&format), format.mChannelsPerFrame.clamp(1, 2));
-    let reader = unsafe { AVAssetReader::assetReaderWithAsset_error(composition) }
-        .map_err(|e| Error::new(ACTION, e.localizedDescription().to_string()))?;
-    let output = sound_output(&sounds, rate, channels)?;
-    if !unsafe { reader.canAddOutput(&output) } {
-        return Err(Error::new(ACTION, "the sound can’t be read"));
-    }
-    unsafe { reader.addOutput(&output) };
+    let mut sound = Sounds::new(source, spans, rate, channels);
     let mut file = Wav::create(to, &format, rate, channels)?;
-    unsafe { reader.setTimeRange(CMTimeRange { start: time(0), duration: time(ticks) }) };
-    if !unsafe { reader.startReading() } {
-        return Err(Error::new(ACTION, said(unsafe { reader.error() }).unwrap_or_else(|| "macOS can’t read it".into())));
-    }
-    // The frames the parts play for: keeping the pitch at another speed rings on a little past
-    // them, and the file ends where they do.
-    let whole = (ticks as f64 / TICKS as f64 * rate).round() as usize;
-    let (mut written, mut told, mut samples) = (0usize, -1.0f32, Vec::<f32>::new());
+    // Interleaved float, as the sound is read.
+    let width = 4 * channels as usize;
+    let whole = sound.frame(ticks);
+    let (mut written, mut told, mut samples) = (0i64, -1.0f32, Vec::<f32>::new());
     while written < whole {
-        let Some(sample) = (unsafe { output.copyNextSampleBuffer() }) else {
-            if unsafe { reader.status() } == AVAssetReaderStatus::Failed {
-                return Err(Error::new(ACTION, said(unsafe { reader.error() }).unwrap_or_else(|| "macOS couldn’t read it".into())));
-            }
-            break;
-        };
+        let Some(sample) = sound.next()? else { break };
         let Some(data) = (unsafe { sample.data_buffer() }) else { continue };
-        // Interleaved float, as the output was asked for.
-        let frame = 4 * channels as usize;
-        let frames = (unsafe { data.data_length() } / frame).min(whole - written);
-        if frames == 0 {
+        let start = sound.frame_at(unsafe { sample.presentation_time_stamp() });
+        let frames = (unsafe { data.data_length() } / width) as i64;
+        // Silence where no part has sound, before the first that does.
+        if start > written {
+            let gap = (start.min(whole) - written) as usize;
+            samples.clear();
+            samples.resize(gap * channels as usize, 0.0);
+            file.write(&mut samples, channels)?;
+            written += gap as i64;
+        }
+        let (skip, end) = (written - start, (start + frames).min(whole));
+        if end <= written {
             continue;
         }
-        samples.resize(frames * channels as usize, 0.0);
-        if unsafe { data.copy_data_bytes(0, frames * frame, NonNull::from(samples.as_mut_slice()).cast()) } != 0 {
-            unsafe { reader.cancelReading() };
+        let count = (end - written) as usize;
+        samples.resize(count * channels as usize, 0.0);
+        if unsafe { data.copy_data_bytes(skip as usize * width, count * width, NonNull::from(samples.as_mut_slice()).cast()) } != 0 {
             return Err(Error::new(ACTION, "macOS couldn’t read the sound"));
         }
-        if let Err(e) = file.write(&mut samples, channels) {
-            unsafe { reader.cancelReading() };
-            return Err(e);
-        }
-        written += frames;
+        file.write(&mut samples, channels)?;
+        written = end;
         let now = written as f32 / whole.max(1) as f32;
         if now > told + 0.002 {
             told = now;
             progress(now);
         }
     }
-    // What rings on past the end is left unread.
-    unsafe { reader.cancelReading() };
+    // A take with no sound to read at all is silent for as long as the parts play.
+    if written < whole {
+        samples.clear();
+        samples.resize((whole - written) as usize * channels as usize, 0.0);
+        file.write(&mut samples, channels)?;
+    }
+    drop(sound);
     file.close()
 }
 
-/// Reads the composition's `sounds` as interleaved float at `rate`, mixed to `channels`, each
-/// part at its speed and its own pitch.
+/// How much more of the take a part at another speed is read with, past its end, in ticks of the
+/// new file: its last moments are played at its speed along with what came after them.
+const MARGIN: i64 = TICKS as i64 / 4;
+
+/// The most frames in a buffer the sound makes, played at another speed or silent.
+const SLICE: usize = 4096;
+
+/// The sound of a take's parts, read a part at a time: interleaved float at `rate` in `channels`,
+/// each part at its speed and its own pitch, in the order they play, with nothing missing.
+///
+/// AVFoundation can play a composition's parts at their speeds itself, but its time-pitch drops
+/// 20 to 150 ms of sound now and then, at random: where one part gives way to another, and
+/// where a movie's sound is read from between its picture. It also runs the parts at their own
+/// speed through it, which changes them a little. So each part is read on its own, at its own
+/// speed, from a composition of just it at the place it plays. A part at its own speed is given
+/// as it's read, sample for sample. One at another speed is played at it by Audio Toolbox's
+/// time-pitch unit, which pulls the part through itself, as fast as it can, so nothing is ever
+/// late to it. Where a part comes up short, silence fills in for it.
+struct Sounds<'a> {
+    source: &'a AVAsset,
+    spans: &'a [Span],
+    /// The next part to read.
+    next: usize,
+    /// The part being read.
+    reading: Option<Reading>,
+    /// A buffer read ahead of the silence that comes before it.
+    held: Option<Retained<CMSampleBuffer>>,
+    /// The frame the next buffer starts at: everything before it has been given.
+    reached: i64,
+    /// The frame the parts end at.
+    whole: i64,
+    /// The format of the buffers given, which those it makes are given in.
+    format: Option<CFRetained<CMFormatDescription>>,
+    /// How long the take plays, in ticks.
+    end: i64,
+    rate: f64,
+    channels: u32,
+}
+
+/// A part being read.
+struct Reading {
+    reader: Retained<AVAssetReader>,
+    played: Played,
+    /// The frames of the new file it plays for, from the first to before the last.
+    first: i64,
+    last: i64,
+}
+
+/// How a part's sound is played.
+enum Played {
+    /// As it's read.
+    Straight(Retained<AVAssetReaderAudioMixOutput>),
+    /// At another speed.
+    Stretched(Stretch),
+}
+
+/// What a part gives next.
+enum Got {
+    /// A buffer, as read.
+    Read(Retained<CMSampleBuffer>),
+    /// Frames played at another speed, interleaved.
+    Played(Vec<f32>),
+    /// Nothing more.
+    Ended,
+}
+
+impl Reading {
+    /// What the part gives next: a buffer as it's read, or `frames` played at its speed.
+    fn next(&mut self, frames: usize) -> Result<Got> {
+        let got = match &mut self.played {
+            Played::Straight(output) => unsafe { output.copyNextSampleBuffer() }.map_or(Got::Ended, Got::Read),
+            Played::Stretched(stretch) => Got::Played(stretch.play(frames)?),
+        };
+        if unsafe { self.reader.status() } == AVAssetReaderStatus::Failed {
+            return Err(Error::new(ACTION, said(unsafe { self.reader.error() }).unwrap_or_else(|| "macOS couldn’t read the sound".into())));
+        }
+        Ok(got)
+    }
+
+    /// The format the part's sound has been read in, once some has been, where it's played at
+    /// another speed.
+    fn format(&self) -> Option<CFRetained<CMFormatDescription>> {
+        match &self.played {
+            Played::Stretched(stretch) => stretch.pull.format.clone(),
+            Played::Straight(_) => None,
+        }
+    }
+}
+
+impl<'a> Sounds<'a> {
+    #[allow(deprecated)]
+    fn new(source: &'a AVAsset, spans: &'a [Span], rate: f64, channels: u32) -> Self {
+        let end = ticks(seconds(unsafe { source.duration() }));
+        let mut sounds = Sounds { source, spans, next: 0, reading: None, held: None, reached: 0, whole: 0, format: None, end, rate, channels };
+        sounds.whole = sounds.frame(spans.iter().map(|s| s.at + s.len).max().unwrap_or(0));
+        sounds
+    }
+
+    /// The frame of the new file that `ticks` into it falls on.
+    fn frame(&self, ticks: i64) -> i64 {
+        (ticks as f64 / TICKS as f64 * self.rate).round() as i64
+    }
+
+    /// The frame of the new file a buffer at `at` starts on.
+    fn frame_at(&self, at: CMTime) -> i64 {
+        (seconds(at) * self.rate).round() as i64
+    }
+
+    /// The next buffer of sound, or none once the parts end.
+    fn next(&mut self) -> Result<Option<Retained<CMSampleBuffer>>> {
+        loop {
+            if let Some(held) = self.held.take() {
+                let start = self.frame_at(unsafe { held.presentation_time_stamp() });
+                if start > self.reached && self.format.is_some() {
+                    self.held = Some(held);
+                    return self.made(None, start - self.reached).map(Some);
+                }
+                self.reached = start + unsafe { held.num_samples() } as i64;
+                return Ok(Some(held));
+            }
+            let Some(reading) = &self.reading else {
+                match self.spans.get(self.next) {
+                    Some(span) => {
+                        self.next += 1;
+                        self.reading = self.open(span)?;
+                        continue;
+                    }
+                    // Silence for whatever the last parts came up short of.
+                    None if self.reached < self.whole && self.format.is_some() => return self.made(None, self.whole - self.reached).map(Some),
+                    None => return Ok(None),
+                }
+            };
+            let (first, last, stretched) = (reading.first, reading.last, matches!(reading.played, Played::Stretched(_)));
+            if stretched {
+                if self.reached >= last {
+                    self.finish();
+                    continue;
+                }
+                if self.reached < first {
+                    if self.format.is_some() {
+                        return self.made(None, first - self.reached).map(Some);
+                    }
+                    self.reached = first;
+                }
+            }
+            let Some(reading) = &mut self.reading else { continue };
+            let got = reading.next(((last - self.reached).max(0) as usize).min(SLICE))?;
+            if self.format.is_none() {
+                self.format = reading.format();
+            }
+            let sample = match got {
+                Got::Read(sample) => sample,
+                // A part with no sound to play has nothing to make its buffers like.
+                Got::Played(_) if self.format.is_none() => {
+                    self.finish();
+                    continue;
+                }
+                Got::Played(samples) => return self.made(Some(&samples), (samples.len() / self.channels as usize) as i64).map(Some),
+                Got::Ended => {
+                    self.finish();
+                    continue;
+                }
+            };
+            let start = self.frame_at(unsafe { sample.presentation_time_stamp() });
+            let count = unsafe { sample.num_samples() } as i64;
+            if start >= last {
+                self.finish();
+                continue;
+            }
+            // Only the frames the part plays for, and none given already.
+            let (from, to) = (start.max(first).max(self.reached), (start + count).min(last));
+            if to <= from {
+                continue;
+            }
+            if self.format.is_none() {
+                self.format = unsafe { sample.format_description() };
+            }
+            self.held = Some(if (from, to) == (start, start + count) { sample } else { trim(&sample, from - start, to - from)? });
+        }
+    }
+
+    /// Starts reading `span`, unless it has no sound.
+    #[allow(deprecated)]
+    fn open(&self, span: &Span) -> Result<Option<Reading>> {
+        let more = if span.retimed() { (span.to + (MARGIN as f64 * span.rate) as i64).min(self.end.max(span.to)) } else { span.to };
+        // At its own speed, where it plays.
+        let read = Span::new(span.from, more, 1.0, span.at);
+        let composition = compose(self.source, &[read])?;
+        let audio_type = key(unsafe { AVMediaTypeAudio }, "audio")?;
+        let sounds = tracks(&*unsafe { composition.tracksWithMediaType(audio_type) });
+        if sounds.is_empty() {
+            return Ok(None);
+        }
+        let reader = unsafe { AVAssetReader::assetReaderWithAsset_error(&composition) }
+            .map_err(|e| Error::new(ACTION, e.localizedDescription().to_string()))?;
+        let output = sound_output(&sounds, self.rate, self.channels)?;
+        if !unsafe { reader.canAddOutput(&output) } {
+            return Err(Error::new(ACTION, "the sound can’t be read"));
+        }
+        unsafe { reader.addOutput(&output) };
+        let played = if span.retimed() { Played::Stretched(Stretch::new(output, self.rate, span.rate, self.channels)?) } else { Played::Straight(output) };
+        unsafe { reader.setTimeRange(CMTimeRange { start: time(read.at), duration: time(read.len) }) };
+        if !unsafe { reader.startReading() } {
+            return Err(Error::new(ACTION, said(unsafe { reader.error() }).unwrap_or_else(|| "macOS can’t read the sound".into())));
+        }
+        Ok(Some(Reading { reader, played, first: self.frame(span.at), last: self.frame(span.at + span.len) }))
+    }
+
+    /// Stops reading the part being read.
+    fn finish(&mut self) {
+        if let Some(reading) = self.reading.take() {
+            unsafe { reading.reader.cancelReading() };
+        }
+    }
+
+    /// A buffer of `frames` from where the sound has reached, at most [`SLICE`] of them: those
+    /// `samples`, interleaved, or silence.
+    fn made(&mut self, samples: Option<&[f32]>, frames: i64) -> Result<Retained<CMSampleBuffer>> {
+        let format = self.format.as_ref().ok_or(Error::new(ACTION, "the sound’s format can’t be read"))?;
+        let frames = frames.min(SLICE as i64);
+        let bytes = frames as usize * 4 * self.channels as usize;
+        let lost = || Error::new(ACTION, "macOS couldn’t make room for the sound");
+        let mut block: *mut CMBlockBuffer = ptr::null_mut();
+        let status = unsafe {
+            CMBlockBuffer::create_with_memory_block(
+                None, ptr::null_mut(), bytes, None, ptr::null(), 0, bytes, kCMBlockBufferAssureMemoryNowFlag, NonNull::from(&mut block),
+            )
+        };
+        // SAFETY: made just now, with a retain this takes over.
+        let block = NonNull::new(block).filter(|_| status == 0).map(|b| unsafe { CFRetained::from_raw(b) }).ok_or_else(lost)?;
+        let filled = match samples.filter(|s| s.len() * 4 >= bytes) {
+            Some(samples) => unsafe { CMBlockBuffer::replace_data_bytes(NonNull::from(samples).cast(), &block, 0, bytes) },
+            None => unsafe { CMBlockBuffer::fill_data_bytes(0, &block, 0, bytes) },
+        };
+        if filled != 0 {
+            return Err(lost());
+        }
+        let at = unsafe { CMTime::new(self.reached, self.rate.round() as i32) };
+        let mut sample: *mut CMSampleBuffer = ptr::null_mut();
+        let status = unsafe {
+            CMAudioSampleBufferCreateReadyWithPacketDescriptions(None, &block, format, frames as isize, at, ptr::null(), NonNull::from(&mut sample))
+        };
+        // SAFETY: as the block.
+        let sample = (status == 0).then(|| unsafe { Retained::from_raw(sample) }).flatten().ok_or_else(lost)?;
+        self.reached += frames;
+        Ok(sample)
+    }
+}
+
+impl Drop for Sounds<'_> {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+/// The `count` frames of `sample` from `skip` on.
+fn trim(sample: &CMSampleBuffer, skip: i64, count: i64) -> Result<Retained<CMSampleBuffer>> {
+    let mut part: *mut CMSampleBuffer = ptr::null_mut();
+    let range = CFRange { location: skip as isize, length: count as isize };
+    let status = unsafe { CMSampleBuffer::copy_sample_buffer_for_range(None, sample, range, NonNull::from(&mut part)) };
+    // SAFETY: a copy made just now, with a retain this takes over.
+    (status == 0).then(|| unsafe { Retained::from_raw(part) }).flatten().ok_or(Error::new(ACTION, "macOS couldn’t cut the sound"))
+}
+
+/// Reads the composition's `sounds` as interleaved float at `rate`, mixed to `channels`.
 fn sound_output(sounds: &NSArray<AVAssetTrack>, rate: f64, channels: u32) -> Result<Retained<AVAssetReaderAudioMixOutput>> {
     let pcm = settings(|set| {
         set("AVFormatIDKey", &integer(kAudioFormatLinearPCM as i64));
@@ -484,12 +789,232 @@ fn sound_output(sounds: &NSArray<AVAssetTrack>, rate: f64, channels: u32) -> Res
         set("AVLinearPCMIsNonInterleaved", &NSNumber::numberWithBool(false));
     });
     let output = unsafe { AVAssetReaderAudioMixOutput::assetReaderAudioMixOutputWithAudioTracks_audioSettings(sounds, Some(&pcm)) };
-    unsafe {
-        // Spectral keeps the pitch at every speed a part can have; it's the one meant for this.
-        output.setAudioTimePitchAlgorithm(key(AVAudioTimePitchAlgorithmSpectral, "Spectral")?);
-        output.setAlwaysCopiesSampleData(false);
-    }
+    unsafe { output.setAlwaysCopiesSampleData(false) };
     Ok(output)
+}
+
+/// Audio Toolbox's time-pitch unit, playing what it pulls from a reader at another speed, at its
+/// own pitch.
+struct Stretch {
+    unit: AudioUnit,
+    /// What it pulls from: boxed, so the unit finds it where it was put.
+    pull: Box<Pull>,
+    /// How many of the frames it plays next are its own delay, to skip.
+    skip: usize,
+    /// The unit's next sample time.
+    time: f64,
+    /// A slice of what it plays, a run of frames to a channel.
+    planes: Vec<f32>,
+    /// What it has played and not yet given, interleaved.
+    played: Vec<f32>,
+    channels: usize,
+}
+
+/// A slice of sound a run of frames to a channel, as the unit plays it, for one or two channels.
+#[repr(C)]
+struct Planes {
+    count: u32,
+    buffers: [AudioBuffer; 2],
+}
+
+/// What a reader reads, as the time-pitch unit pulls it.
+struct Pull {
+    output: Retained<AVAssetReaderAudioMixOutput>,
+    /// The last buffer read, interleaved, and how many of its frames have been pulled.
+    read: Vec<f32>,
+    pulled: usize,
+    channels: usize,
+    /// The format it's read in.
+    format: Option<CFRetained<CMFormatDescription>>,
+    /// Whether the reader has given all it will.
+    ended: bool,
+}
+
+impl Stretch {
+    /// The unit, playing what `output` reads at `rate` and in `channels`, `speed` times as fast.
+    fn new(output: Retained<AVAssetReaderAudioMixOutput>, rate: f64, speed: f64, channels: u32) -> Result<Self> {
+        let failed = |what: &str, status: i32| Error::new(ACTION, format!("macOS couldn’t {what} (error {status})"));
+        let check = |what: &str, status: i32| if status == 0 { Ok(()) } else { Err(failed(what, status)) };
+        let mut description = AudioComponentDescription {
+            componentType: kAudioUnitType_FormatConverter,
+            componentSubType: kAudioUnitSubType_NewTimePitch,
+            componentManufacturer: kAudioUnitManufacturer_Apple,
+            componentFlags: 0,
+            componentFlagsMask: 0,
+        };
+        let component = unsafe { AudioComponentFindNext(ptr::null_mut(), NonNull::from(&mut description)) };
+        if component.is_null() {
+            return Err(Error::new(ACTION, "macOS can’t play sound at another speed"));
+        }
+        let mut unit: AudioUnit = ptr::null_mut();
+        check("play sound at another speed", unsafe { AudioComponentInstanceNew(component, NonNull::from(&mut unit)) })?;
+        let channels = channels.clamp(1, 2) as usize;
+        let pull = Box::new(Pull { output, read: Vec::new(), pulled: 0, channels, format: None, ended: false });
+        let mut stretch = Stretch { unit, pull, skip: 0, time: 0.0, planes: vec![0.0; SLICE * channels], played: Vec::new(), channels };
+        // From here, dropping it disposes of the unit.
+        let format = AudioStreamBasicDescription {
+            mSampleRate: rate,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagsNativeFloatPacked | kAudioFormatFlagIsNonInterleaved,
+            mBytesPerPacket: 4,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 4,
+            mChannelsPerFrame: channels as u32,
+            mBitsPerChannel: 32,
+            mReserved: 0,
+        };
+        let set = |id: u32, scope: u32, data: *const c_void, size: usize| unsafe { AudioUnitSetProperty(unit, id, scope, 0, data, size as u32) };
+        let size = size_of::<AudioStreamBasicDescription>();
+        for scope in [kAudioUnitScope_Input, kAudioUnitScope_Output] {
+            check("play this sound at another speed", set(kAudioUnitProperty_StreamFormat, scope, ptr::from_ref(&format).cast(), size))?;
+        }
+        let most = SLICE as u32;
+        check("play sound at another speed", set(kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, ptr::from_ref(&most).cast(), 4))?;
+        let pull: *mut Pull = &mut *stretch.pull;
+        let callback = AURenderCallbackStruct { inputProc: Some(pull_sound), inputProcRefCon: pull.cast() };
+        let size = size_of::<AURenderCallbackStruct>();
+        check("play sound at another speed", set(kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, ptr::from_ref(&callback).cast(), size))?;
+        check("play sound at another speed", unsafe { AudioUnitInitialize(unit) })?;
+        let status = unsafe { AudioUnitSetParameter(unit, kNewTimePitchParam_Rate, kAudioUnitScope_Global, 0, speed as f32, 0) };
+        check("play sound at that speed", status)?;
+        // Its delay, which depends on the speed.
+        let (mut latency, mut size) = (0.0f64, size_of::<f64>() as u32);
+        let status = unsafe {
+            AudioUnitGetProperty(unit, kAudioUnitProperty_Latency, kAudioUnitScope_Global, 0, NonNull::from(&mut latency).cast(), NonNull::from(&mut size))
+        };
+        if status == 0 && latency.is_finite() {
+            stretch.skip = (latency * rate).round().max(0.0) as usize;
+        }
+        Ok(stretch)
+    }
+
+    /// The next `frames` it plays, interleaved.
+    fn play(&mut self, frames: usize) -> Result<Vec<f32>> {
+        let channels = self.channels;
+        while self.played.len() < frames * channels {
+            let empty = AudioBuffer { mNumberChannels: 1, mDataByteSize: 0, mData: ptr::null_mut() };
+            let mut planes = Planes { count: channels as u32, buffers: [empty; 2] };
+            for (c, plane) in self.planes.as_chunks_mut::<SLICE>().0.iter_mut().enumerate() {
+                planes.buffers[c] = AudioBuffer { mNumberChannels: 1, mDataByteSize: (SLICE * 4) as u32, mData: plane.as_mut_ptr().cast() };
+            }
+            // SAFETY: plain data, all of it valid zeroed.
+            let mut stamp: AudioTimeStamp = unsafe { std::mem::zeroed() };
+            stamp.mSampleTime = self.time;
+            stamp.mFlags = AudioTimeStampFlags::SampleTimeValid;
+            let mut flags = AudioUnitRenderActionFlags::empty();
+            // SAFETY: a list of `channels` buffers of SLICE frames, laid out as an AudioBufferList.
+            let status = unsafe { AudioUnitRender(self.unit, &mut flags, NonNull::from(&mut stamp), 0, SLICE as u32, NonNull::from(&mut planes).cast()) };
+            if status != 0 {
+                return Err(Error::new(ACTION, format!("macOS couldn’t play the sound at another speed (error {status})")));
+            }
+            self.time += SLICE as f64;
+            // The unit may have played into buffers of its own.
+            let mut heard: [&[f32]; 2] = [&[], &[]];
+            for (c, buffer) in planes.buffers.iter().take(channels).enumerate() {
+                let len = (buffer.mDataByteSize as usize / 4).min(SLICE);
+                if !buffer.mData.is_null() {
+                    // SAFETY: the unit's buffer, as long as it says, until it plays again.
+                    heard[c] = unsafe { std::slice::from_raw_parts(buffer.mData.cast::<f32>(), len) };
+                }
+            }
+            let skip = self.skip.min(SLICE);
+            self.skip -= skip;
+            for i in skip..SLICE {
+                for plane in &heard[..channels] {
+                    self.played.push(plane.get(i).copied().unwrap_or(0.0));
+                }
+            }
+        }
+        let rest = self.played.split_off(frames * channels);
+        Ok(std::mem::replace(&mut self.played, rest))
+    }
+}
+
+impl Drop for Stretch {
+    fn drop(&mut self) {
+        unsafe {
+            AudioUnitUninitialize(self.unit);
+            AudioComponentInstanceDispose(self.unit);
+        }
+    }
+}
+
+impl Pull {
+    /// Reads the next buffer, and says whether there was one.
+    fn more(&mut self) -> bool {
+        while !self.ended {
+            let Some(sample) = (unsafe { self.output.copyNextSampleBuffer() }) else {
+                self.ended = true;
+                break;
+            };
+            if self.format.is_none() {
+                self.format = unsafe { sample.format_description() };
+            }
+            let Some(data) = (unsafe { sample.data_buffer() }) else { continue };
+            let width = 4 * self.channels;
+            let bytes = unsafe { data.data_length() } / width * width;
+            if bytes == 0 {
+                continue;
+            }
+            self.read.resize(bytes / 4, 0.0);
+            if unsafe { data.copy_data_bytes(0, bytes, NonNull::from(self.read.as_mut_slice()).cast()) } != 0 {
+                self.ended = true;
+                break;
+            }
+            self.pulled = 0;
+            return true;
+        }
+        false
+    }
+}
+
+/// Gives the time-pitch unit the frames it asks for: what the reader reads, then silence.
+unsafe extern "C-unwind" fn pull_sound(
+    pull: NonNull<c_void>,
+    _: NonNull<AudioUnitRenderActionFlags>,
+    _: NonNull<AudioTimeStamp>,
+    _: u32,
+    frames: u32,
+    data: *mut AudioBufferList,
+) -> i32 {
+    // SAFETY: the Pull the unit was given, which outlives it, and the unit's own list of buffers.
+    let pull = unsafe { pull.cast::<Pull>().as_mut() };
+    let Some(list) = (unsafe { data.as_mut() }) else { return -50 };
+    let count = list.mNumberBuffers as usize;
+    let buffers = unsafe { std::slice::from_raw_parts_mut(ptr::addr_of_mut!(list.mBuffers).cast::<AudioBuffer>(), count) };
+    let mut planes: Vec<&mut [f32]> = buffers
+        .iter_mut()
+        .filter(|b| !b.mData.is_null())
+        .map(|b| unsafe { std::slice::from_raw_parts_mut(b.mData.cast::<f32>(), b.mDataByteSize as usize / 4) })
+        .collect();
+    let (frames, channels) = (frames as usize, pull.channels);
+    let mut done = 0;
+    while done < frames {
+        let left = pull.read.len() / channels - pull.pulled;
+        if left == 0 {
+            if pull.more() {
+                continue;
+            }
+            break;
+        }
+        let n = left.min(frames - done);
+        for (c, plane) in planes.iter_mut().enumerate() {
+            let c = c.min(channels - 1);
+            for i in 0..n {
+                if let (Some(to), Some(from)) = (plane.get_mut(done + i), pull.read.get((pull.pulled + i) * channels + c)) {
+                    *to = *from;
+                }
+            }
+        }
+        pull.pulled += n;
+        done += n;
+    }
+    for plane in &mut planes {
+        for to in plane.iter_mut().take(frames).skip(done) {
+            *to = 0.0;
+        }
+    }
+    0
 }
 
 /// A WAV file Audio Toolbox writes, fed interleaved float.
@@ -826,6 +1351,52 @@ mod tests {
             at += 8 + size as usize + (size & 1) as usize;
         }
         (format.0, format.1, data)
+    }
+
+    /// A WAV's float samples, interleaved.
+    fn wav_samples(file: &[u8]) -> Vec<f32> {
+        let mut at = 12;
+        while at + 8 <= file.len() {
+            let size = u32::from_le_bytes(file[at + 4..at + 8].try_into().unwrap()) as usize;
+            if &file[at..at + 4] == b"data" {
+                return file[at + 8..at + 8 + size].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+            }
+            at += 8 + size + (size & 1);
+        }
+        Vec::new()
+    }
+
+    #[test]
+    fn parts_at_other_speeds_drop_nothing_and_leave_the_rest_as_it_was() {
+        let dir = std::env::temp_dir().join(format!("medio-cut-speeds-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (from, to, again) = (dir.join("take.wav"), dir.join("cut.wav"), dir.join("again.wav"));
+        float_wav(&from, 4.0);
+        // Half a second, a second, a quarter, two seconds.
+        let parts = [
+            Part { start: 0.0, end: 1.0, rate: 2.0 },
+            Part { start: 1.0, end: 2.0, rate: 1.0 },
+            Part { start: 2.0, end: 3.0, rate: 4.0 },
+            Part { start: 3.0, end: 4.0, rate: 0.5 },
+        ];
+        let made = cut(&from, &to, &parts, Reencode::default(), |_| {});
+        let again_made = cut(&from, &again, &parts, Reencode::default(), |_| {});
+        let files = (std::fs::read(&from), std::fs::read(&to), std::fs::read(&again));
+        let _ = std::fs::remove_dir_all(&dir);
+        made.unwrap();
+        again_made.unwrap();
+        let (source, file) = (wav_samples(&files.0.unwrap()), files.1.unwrap());
+        let cut = wav_samples(&file);
+        assert_eq!(cut.len(), 180_000 * 2, "3.75 s of stereo frames");
+        // The part at its own speed is the take's own samples, every one.
+        assert!(cut[24_000 * 2..72_000 * 2] == source[48_000 * 2..96_000 * 2], "the part at its own speed changed");
+        // The tone plays throughout: no 10 ms of it goes quiet, at any speed or where they meet.
+        for (n, block) in cut.chunks(480 * 2).enumerate() {
+            let peak = block.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+            assert!(peak > 0.1, "quiet at {:.2} s: {peak}", n as f64 * 0.01);
+        }
+        // And it comes out the same every time.
+        assert!(file == files.2.unwrap(), "two cuts of the same parts differ");
     }
 
     #[test]
