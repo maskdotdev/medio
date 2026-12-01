@@ -14,6 +14,10 @@
 //! WAV is written by Audio Toolbox, as the recorder writes one: AVAssetWriter won't write a WAV of
 //! float samples, which Medio records.
 //!
+//! Sound written again crosses from one part to the next over 10 ms where they meet, so a cut
+//! through loud sound doesn't click. A WAV of more than one part is written again for that, sample
+//! for sample everywhere but there. A copy can't cross them: its sound is cut where they meet.
+//!
 //! A take made smaller is encoded again the same way, its picture scaled down or at less detail
 //! as [`Shrink`] plans. One made to fit under a size that comes out over it is made again, at a
 //! rate as much lower. A sound made smaller is written as Apple Lossless or AAC, and at a lower
@@ -49,14 +53,15 @@ use objc2_audio_toolbox::{
     kNewTimePitchParam_Rate,
 };
 use objc2_core_audio_types::{
-    AudioBuffer, AudioBufferList, AudioStreamBasicDescription, AudioTimeStamp, AudioTimeStampFlags, kAudioFormatAppleLossless,
-    kAudioFormatFlagIsFloat, kAudioFormatFlagIsNonInterleaved, kAudioFormatFlagIsPacked, kAudioFormatFlagIsSignedInteger,
-    kAudioFormatFlagsNativeFloatPacked, kAudioFormatLinearPCM, kAudioFormatMPEG4AAC,
+    AudioBuffer, AudioBufferList, AudioChannelLayout, AudioStreamBasicDescription, AudioTimeStamp, AudioTimeStampFlags,
+    kAudioChannelLayoutTag_Mono, kAudioChannelLayoutTag_Stereo, kAudioFormatAppleLossless, kAudioFormatFlagIsFloat,
+    kAudioFormatFlagIsNonInterleaved, kAudioFormatFlagIsPacked, kAudioFormatFlagIsSignedInteger, kAudioFormatFlagsNativeFloatPacked,
+    kAudioFormatLinearPCM, kAudioFormatMPEG4AAC,
 };
-use objc2_core_foundation::{CFRange, CFRetained, CFString, CFURL};
+use objc2_core_foundation::{CFRetained, CFString, CFURL};
 use objc2_core_media::{
-    CMAudioFormatDescriptionGetStreamBasicDescription, CMAudioSampleBufferCreateReadyWithPacketDescriptions, CMBlockBuffer,
-    CMFormatDescription, CMSampleBuffer, CMTime, CMTimeRange, kCMBlockBufferAssureMemoryNowFlag, kCMPersistentTrackID_Invalid,
+    CMAudioFormatDescriptionCreate, CMAudioFormatDescriptionGetStreamBasicDescription, CMAudioSampleBufferCreateReadyWithPacketDescriptions,
+    CMBlockBuffer, CMFormatDescription, CMSampleBuffer, CMTime, CMTimeRange, kCMBlockBufferAssureMemoryNowFlag, kCMPersistentTrackID_Invalid,
 };
 use objc2_core_video::{kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange};
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSMutableDictionary, NSNumber, NSString, NSURL};
@@ -84,7 +89,8 @@ const REFITS: u32 = 2;
 /// other, each at its speed, and says how long it plays. Its kind is read off `to`'s extension
 /// (`mov`, `mp4`, `m4a` or `wav`), and a file already at `to` is an error, never written over.
 /// A take with a part at another speed, or made smaller, is encoded again, its picture as `how`
-/// says. `progress` hears how far it is, from 0 to 1, as it goes. Reads and writes whole files,
+/// says, and a WAV of more than one part is written again, to cross its parts where they meet.
+/// `progress` hears how far it is, from 0 to 1, as it goes. Reads and writes whole files,
 /// so it's never called on the main thread.
 #[allow(deprecated)]
 pub fn cut(from: &Path, to: &Path, parts: &[Part], how: Reencode, mut progress: impl FnMut(f32)) -> Result<Made> {
@@ -114,13 +120,15 @@ pub fn cut(from: &Path, to: &Path, parts: &[Part], how: Reencode, mut progress: 
         spans.push(span);
     }
     let composition = compose(&asset, &spans)?;
-    let copied = !parts.iter().any(Part::retimed) && how.shrink.is_none();
+    // A WAV of more than one part is written again, to cross the parts where they meet: it's
+    // sample for sample everywhere else.
+    let copied = !parts.iter().any(Part::retimed) && how.shrink.is_none() && !(wave && parts.len() > 1);
     let (mut asked, mut refits) = (how, 0);
     let plan = loop {
         let made = if copied {
             copy(&composition, &dest, kind, &mut progress).map(|()| None)
         } else if wave {
-            wav(&asset, &spans, to, at, &mut progress).map(|()| None)
+            wav(&asset, &spans, to, &mut progress).map(|()| None)
         } else {
             encode(&asset, &composition, &spans, &dest, kind, at, asked, &mut progress)
         };
@@ -173,6 +181,11 @@ impl Span {
     /// Whether it plays at another speed, as [`Part::retimed`] says.
     fn retimed(&self) -> bool {
         Part { start: 0.0, end: 1.0, rate: self.rate }.retimed()
+    }
+
+    /// How fast it plays: 1 at its own speed.
+    fn speed(&self) -> f64 {
+        if self.retimed() { self.rate } else { 1.0 }
     }
 }
 
@@ -249,7 +262,7 @@ enum Feed<'a> {
     /// The picture, read from the whole composition.
     Picture(Retained<AVAssetReaderOutput>),
     /// The sound, a part at a time.
-    Sound(Sounds<'a>),
+    Sound(Box<Sounds<'a>>),
 }
 
 /// Reads the composition of `spans`, its parts at their speeds, and encodes it into `dest` the
@@ -354,7 +367,7 @@ fn encode(
         }
         let input = unsafe { AVAssetWriterInput::initWithMediaType_outputSettings(AVAssetWriterInput::alloc(), audio_type, Some(&out)) };
         let sound = Sounds::new(source, spans, rate, channels as u32);
-        lanes.push(lane(&writer, Feed::Sound(sound), input, "sound")?);
+        lanes.push(lane(&writer, Feed::Sound(Box::new(sound)), input, "sound")?);
     }
 
     if lanes.is_empty() {
@@ -394,7 +407,7 @@ fn encode(
                 busy = true;
                 let next = match &mut lane.feed {
                     Feed::Picture(output) => unsafe { output.copyNextSampleBuffer() },
-                    Feed::Sound(sound) => sound.next().inspect_err(|_| halt())?,
+                    Feed::Sound(sound) => sound.buffer().inspect_err(|_| halt())?,
                 };
                 let Some(sample) = next else {
                     if pictured && unsafe { reader.status() } == AVAssetReaderStatus::Failed {
@@ -460,54 +473,23 @@ fn lane<'a>(writer: &AVAssetWriter, feed: Feed<'a>, input: Retained<AVAssetWrite
 
 /// Reads the sound of `source`'s `spans`, each at its speed, into a WAV at `to` in the PCM
 /// `source` has. Audio Toolbox writes it, as the recorder does: AVAssetWriter won't write a WAV
-/// of float samples. `ticks` is how long the parts play.
+/// of float samples.
 #[allow(deprecated)]
-fn wav(source: &AVAsset, spans: &[Span], to: &Path, ticks: i64, progress: &mut impl FnMut(f32)) -> Result<()> {
+fn wav(source: &AVAsset, spans: &[Span], to: &Path, progress: &mut impl FnMut(f32)) -> Result<()> {
     let audio_type = key(unsafe { AVMediaTypeAudio }, "audio")?;
     let track = unsafe { source.tracksWithMediaType(audio_type) }.firstObject().ok_or(Error::new(ACTION, "it has no sound to keep"))?;
     let format = stream(&track).ok_or(Error::new(ACTION, "the sound’s format can’t be read"))?;
     let (rate, channels) = (own_rate(&format), format.mChannelsPerFrame.clamp(1, 2));
     let mut sound = Sounds::new(source, spans, rate, channels);
     let mut file = Wav::create(to, &format, rate, channels)?;
-    // Interleaved float, as the sound is read.
-    let width = 4 * channels as usize;
-    let whole = sound.frame(ticks);
-    let (mut written, mut told, mut samples) = (0i64, -1.0f32, Vec::<f32>::new());
-    while written < whole {
-        let Some(sample) = sound.next()? else { break };
-        let Some(data) = (unsafe { sample.data_buffer() }) else { continue };
-        let start = sound.frame_at(unsafe { sample.presentation_time_stamp() });
-        let frames = (unsafe { data.data_length() } / width) as i64;
-        // Silence where no part has sound, before the first that does.
-        if start > written {
-            let gap = (start.min(whole) - written) as usize;
-            samples.clear();
-            samples.resize(gap * channels as usize, 0.0);
-            file.write(&mut samples, channels)?;
-            written += gap as i64;
-        }
-        let (skip, end) = (written - start, (start + frames).min(whole));
-        if end <= written {
-            continue;
-        }
-        let count = (end - written) as usize;
-        samples.resize(count * channels as usize, 0.0);
-        if unsafe { data.copy_data_bytes(skip as usize * width, count * width, NonNull::from(samples.as_mut_slice()).cast()) } != 0 {
-            return Err(Error::new(ACTION, "macOS couldn’t read the sound"));
-        }
+    let mut told = -1.0f32;
+    while let Some((at, mut samples)) = sound.next()? {
         file.write(&mut samples, channels)?;
-        written = end;
-        let now = written as f32 / whole.max(1) as f32;
+        let now = (at + (samples.len() / channels as usize) as i64) as f32 / sound.whole.max(1) as f32;
         if now > told + 0.002 {
             told = now;
             progress(now);
         }
-    }
-    // A take with no sound to read at all is silent for as long as the parts play.
-    if written < whole {
-        samples.clear();
-        samples.resize((whole - written) as usize * channels as usize, 0.0);
-        file.write(&mut samples, channels)?;
     }
     drop(sound);
     file.close()
@@ -517,7 +499,10 @@ fn wav(source: &AVAsset, spans: &[Span], to: &Path, ticks: i64, progress: &mut i
 /// new file: its last moments are played at its speed along with what came after them.
 const MARGIN: i64 = TICKS as i64 / 4;
 
-/// The most frames in a buffer the sound makes, played at another speed or silent.
+/// How long two parts' sound crosses each side of where they meet, in ticks: 5 ms, 10 ms in all.
+const CROSSING: i64 = TICKS as i64 / 200;
+
+/// The most frames in a buffer the sound makes.
 const SLICE: usize = 4096;
 
 /// The sound of a take's parts, read a part at a time: interleaved float at `rate` in `channels`,
@@ -526,25 +511,33 @@ const SLICE: usize = 4096;
 /// AVFoundation can play a composition's parts at their speeds itself, but its time-pitch drops
 /// 20 to 150 ms of sound now and then, at random: where one part gives way to another, and
 /// where a movie's sound is read from between its picture. It also runs the parts at their own
-/// speed through it, which changes them a little. So each part is read on its own, at its own
-/// speed, from a composition of just it at the place it plays. A part at its own speed is given
-/// as it's read, sample for sample. One at another speed is played at it by Audio Toolbox's
-/// time-pitch unit, which pulls the part through itself, as fast as it can, so nothing is ever
-/// late to it. Where a part comes up short, silence fills in for it.
+/// speed through it, which changes them a little. So each part is read on its own, from a
+/// composition of just it. A part at its own speed is given as it's read, sample for sample. One
+/// at another speed is played at it by Audio Toolbox's time-pitch unit, which pulls the part
+/// through itself, as fast as it can, so nothing is ever late to it. Where a part comes up short,
+/// silence fills in for it.
+///
+/// Where one part meets the next, each is read [`CROSSING`] on into the other's time, and the one
+/// fades out as the other fades in, along half a cosine, so the two always add up to one and the
+/// cut doesn't click. Parts that follow on in the take, at its own speed, meet as they are.
 struct Sounds<'a> {
     source: &'a AVAsset,
     spans: &'a [Span],
+    /// How many frames each side of where a part meets the one before it the two cross: none
+    /// before the first part, or after the last.
+    halves: Vec<i64>,
     /// The next part to read.
     next: usize,
     /// The part being read.
     reading: Option<Reading>,
-    /// A buffer read ahead of the silence that comes before it.
-    held: Option<Retained<CMSampleBuffer>>,
-    /// The frame the next buffer starts at: everything before it has been given.
-    reached: i64,
+    /// The sound read and not yet given, interleaved, from frame `base` of the new file.
+    mix: Vec<f32>,
+    base: i64,
+    /// The frame of the new file before which no part will add to the mix again.
+    settled: i64,
     /// The frame the parts end at.
     whole: i64,
-    /// The format of the buffers given, which those it makes are given in.
+    /// The format of the buffers it makes.
     format: Option<CFRetained<CMFormatDescription>>,
     /// How long the take plays, in ticks.
     end: i64,
@@ -552,13 +545,57 @@ struct Sounds<'a> {
     channels: u32,
 }
 
+/// Where a part's sound plays in the new file, in frames: from `head` before `first`, where it
+/// begins, to `tail` past `last`, where it ends. It fades in over twice `head` frames around
+/// `first` and out over twice `tail` around `last`, crossing the parts beside it there.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Fades {
+    first: i64,
+    last: i64,
+    head: i64,
+    tail: i64,
+}
+
+impl Fades {
+    /// The first frame it plays in.
+    fn from(&self) -> i64 {
+        self.first - self.head
+    }
+
+    /// The frame it plays up to.
+    fn to(&self) -> i64 {
+        self.last + self.tail
+    }
+
+    /// The frames it plays in alone, at full: from the first, up to the second.
+    fn alone(&self) -> (i64, i64) {
+        (self.first + self.head, self.last - self.tail)
+    }
+
+    /// How loud it is at frame `f`, one it doesn't play in alone.
+    fn gain(&self, f: i64) -> f32 {
+        let rise = |x: f64| ((1.0 - (std::f64::consts::PI * x).cos()) / 2.0) as f32;
+        if f < self.first + self.head {
+            rise(((f - self.from()) as f64 + 0.5) / (2 * self.head) as f64)
+        } else {
+            rise(((self.to() - f) as f64 - 0.5) / (2 * self.tail) as f64)
+        }
+    }
+}
+
 /// A part being read.
 struct Reading {
     reader: Retained<AVAssetReader>,
     played: Played,
-    /// The frames of the new file it plays for, from the first to before the last.
-    first: i64,
-    last: i64,
+    /// Where it plays in the new file.
+    fades: Fades,
+    /// The frame of the take the part starts at.
+    start: i64,
+    speed: f64,
+    rate: f64,
+    channels: usize,
+    /// The frame of the new file it plays next, at another speed, once that's known.
+    at: Option<i64>,
 }
 
 /// How a part's sound is played.
@@ -569,36 +606,42 @@ enum Played {
     Stretched(Stretch),
 }
 
-/// What a part gives next.
-enum Got {
-    /// A buffer, as read.
-    Read(Retained<CMSampleBuffer>),
-    /// Frames played at another speed, interleaved.
-    Played(Vec<f32>),
-    /// Nothing more.
-    Ended,
-}
-
 impl Reading {
-    /// What the part gives next: a buffer as it's read, or `frames` played at its speed.
-    fn next(&mut self, frames: usize) -> Result<Got> {
+    /// The part's next sound, interleaved, and the frame of the new file it starts at, or none
+    /// once it has played all it will.
+    fn next(&mut self) -> Result<Option<(i64, Vec<f32>)>> {
+        let lost = || Error::new(ACTION, said(unsafe { self.reader.error() }).unwrap_or_else(|| "macOS couldn’t read the sound".into()));
         let got = match &mut self.played {
-            Played::Straight(output) => unsafe { output.copyNextSampleBuffer() }.map_or(Got::Ended, Got::Read),
-            Played::Stretched(stretch) => Got::Played(stretch.play(frames)?),
+            Played::Straight(output) => match unsafe { output.copyNextSampleBuffer() } {
+                // As far from the part's start as it is in the take.
+                Some(sample) => {
+                    let mut samples = Vec::new();
+                    if !copy_samples(&sample, self.channels, &mut samples) {
+                        return Err(lost());
+                    }
+                    let at = (seconds(unsafe { sample.presentation_time_stamp() }) * self.rate).round() as i64;
+                    Some((self.fades.first + at - self.start, samples))
+                }
+                None => None,
+            },
+            Played::Stretched(stretch) => {
+                let frames = self.at.map_or(SLICE as i64, |at| (self.fades.to() - at).min(SLICE as i64));
+                if frames <= 0 {
+                    None
+                } else {
+                    let samples = stretch.play(frames as usize)?;
+                    // Its first frame plays as far from the part's start as it was read from, at its speed.
+                    let (first, start, rate, speed) = (self.fades.first, self.start as f64, self.rate, self.speed);
+                    let at = self.at.or_else(|| stretch.pull.begun.map(|b| first + ((b * rate - start) / speed).round() as i64));
+                    self.at = at.map(|at| at + frames);
+                    at.map(|at| (at, samples))
+                }
+            }
         };
         if unsafe { self.reader.status() } == AVAssetReaderStatus::Failed {
-            return Err(Error::new(ACTION, said(unsafe { self.reader.error() }).unwrap_or_else(|| "macOS couldn’t read the sound".into())));
+            return Err(lost());
         }
         Ok(got)
-    }
-
-    /// The format the part's sound has been read in, once some has been, where it's played at
-    /// another speed.
-    fn format(&self) -> Option<CFRetained<CMFormatDescription>> {
-        match &self.played {
-            Played::Stretched(stretch) => stretch.pull.format.clone(),
-            Played::Straight(_) => None,
-        }
     }
 }
 
@@ -606,9 +649,21 @@ impl<'a> Sounds<'a> {
     #[allow(deprecated)]
     fn new(source: &'a AVAsset, spans: &'a [Span], rate: f64, channels: u32) -> Self {
         let end = ticks(seconds(unsafe { source.duration() }));
-        let mut sounds = Sounds { source, spans, next: 0, reading: None, held: None, reached: 0, whole: 0, format: None, end, rate, channels };
-        sounds.whole = sounds.frame(spans.iter().map(|s| s.at + s.len).max().unwrap_or(0));
-        sounds
+        let frame = |ticks: i64| (ticks as f64 / TICKS as f64 * rate).round() as i64;
+        let mut halves = vec![0; spans.len() + 1];
+        for (k, pair) in spans.windows(2).enumerate() {
+            let (a, b) = (&pair[0], &pair[1]);
+            if a.to == b.from && !a.retimed() && !b.retimed() {
+                continue;
+            }
+            // No more than half of either part, or than the take has past the one and before
+            // the other, at its speed.
+            let long = |s: &Span| frame(s.at + s.len) - frame(s.at);
+            let (past, before) = (frame(((end - a.to).max(0) as f64 / a.speed()) as i64), frame((b.from as f64 / b.speed()) as i64));
+            halves[k + 1] = frame(CROSSING).min(long(a) / 2).min(long(b) / 2).min(past).min(before).max(0);
+        }
+        let whole = frame(spans.iter().map(|s| s.at + s.len).max().unwrap_or(0));
+        Sounds { source, spans, halves, next: 0, reading: None, mix: Vec::new(), base: 0, settled: 0, whole, format: None, end, rate, channels }
     }
 
     /// The frame of the new file that `ticks` into it falls on.
@@ -616,90 +671,104 @@ impl<'a> Sounds<'a> {
         (ticks as f64 / TICKS as f64 * self.rate).round() as i64
     }
 
-    /// The frame of the new file a buffer at `at` starts on.
-    fn frame_at(&self, at: CMTime) -> i64 {
-        (seconds(at) * self.rate).round() as i64
+    /// Where the `k`th part plays in the new file.
+    fn fades(&self, k: usize) -> Fades {
+        let span = &self.spans[k];
+        Fades { first: self.frame(span.at), last: self.frame(span.at + span.len), head: self.halves[k], tail: self.halves[k + 1] }
     }
 
-    /// The next buffer of sound, or none once the parts end.
-    fn next(&mut self) -> Result<Option<Retained<CMSampleBuffer>>> {
+    /// The next run of sound, interleaved, and the frame of the new file it starts at, or none
+    /// once the parts end: each run from where the last ended, from the first frame to the last,
+    /// silent where no part plays.
+    fn next(&mut self) -> Result<Option<(i64, Vec<f32>)>> {
+        let width = self.channels as usize;
         loop {
-            if let Some(held) = self.held.take() {
-                let start = self.frame_at(unsafe { held.presentation_time_stamp() });
-                if start > self.reached && self.format.is_some() {
-                    self.held = Some(held);
-                    return self.made(None, start - self.reached).map(Some);
+            let ready = self.settled.min(self.whole) - self.base;
+            if ready >= SLICE as i64 || (ready > 0 && self.settled >= self.whole) {
+                let frames = ready.min(SLICE as i64);
+                let count = frames as usize * width;
+                if self.mix.len() < count {
+                    self.mix.resize(count, 0.0);
                 }
-                self.reached = start + unsafe { held.num_samples() } as i64;
-                return Ok(Some(held));
+                let rest = self.mix.split_off(count);
+                let at = self.base;
+                self.base += frames;
+                return Ok(Some((at, std::mem::replace(&mut self.mix, rest))));
             }
-            let Some(reading) = &self.reading else {
-                match self.spans.get(self.next) {
-                    Some(span) => {
-                        self.next += 1;
-                        self.reading = self.open(span)?;
-                        continue;
-                    }
-                    // Silence for whatever the last parts came up short of.
-                    None if self.reached < self.whole && self.format.is_some() => return self.made(None, self.whole - self.reached).map(Some),
-                    None => return Ok(None),
-                }
-            };
-            let (first, last, stretched) = (reading.first, reading.last, matches!(reading.played, Played::Stretched(_)));
-            if stretched {
-                if self.reached >= last {
-                    self.finish();
+            if self.base >= self.whole {
+                return Ok(None);
+            }
+            let Some(reading) = &mut self.reading else {
+                if self.next == self.spans.len() {
+                    self.settled = self.whole;
                     continue;
                 }
-                if self.reached < first {
-                    if self.format.is_some() {
-                        return self.made(None, first - self.reached).map(Some);
-                    }
-                    self.reached = first;
+                let k = self.next;
+                self.next += 1;
+                self.reading = self.open(k)?;
+                if self.reading.is_none() {
+                    // A part with no sound is silent.
+                    self.settled = self.settled.max(self.fades(k).alone().1);
                 }
-            }
-            let Some(reading) = &mut self.reading else { continue };
-            let got = reading.next(((last - self.reached).max(0) as usize).min(SLICE))?;
-            if self.format.is_none() {
-                self.format = reading.format();
-            }
-            let sample = match got {
-                Got::Read(sample) => sample,
-                // A part with no sound to play has nothing to make its buffers like.
-                Got::Played(_) if self.format.is_none() => {
-                    self.finish();
-                    continue;
-                }
-                Got::Played(samples) => return self.made(Some(&samples), (samples.len() / self.channels as usize) as i64).map(Some),
-                Got::Ended => {
-                    self.finish();
-                    continue;
-                }
-            };
-            let start = self.frame_at(unsafe { sample.presentation_time_stamp() });
-            let count = unsafe { sample.num_samples() } as i64;
-            if start >= last {
-                self.finish();
                 continue;
+            };
+            let fades = reading.fades;
+            match reading.next()? {
+                Some((at, samples)) if at < fades.to() => self.add(at, &samples, fades),
+                _ => {
+                    self.finish();
+                    self.settled = self.settled.max(fades.alone().1);
+                }
             }
-            // Only the frames the part plays for, and none given already.
-            let (from, to) = (start.max(first).max(self.reached), (start + count).min(last));
-            if to <= from {
-                continue;
-            }
-            if self.format.is_none() {
-                self.format = unsafe { sample.format_description() };
-            }
-            self.held = Some(if (from, to) == (start, start + count) { sample } else { trim(&sample, from - start, to - from)? });
         }
     }
 
-    /// Starts reading `span`, unless it has no sound.
+    /// Adds `samples`, interleaved, from frame `at` of the new file, to the mix, as loud as the
+    /// `fades` of the part they're from say: only those in the frames it plays in, and none of
+    /// those already given.
+    fn add(&mut self, at: i64, samples: &[f32], fades: Fades) {
+        let width = self.channels as usize;
+        let end = at + (samples.len() / width) as i64;
+        let (from, to) = (at.max(fades.from()).max(self.base), end.min(fades.to()));
+        let alone = fades.alone();
+        if to > from {
+            let room = (to - self.base) as usize * width;
+            if self.mix.len() < room {
+                self.mix.resize(room, 0.0);
+            }
+            let mut f = from;
+            while f < to {
+                let (s, m) = ((f - at) as usize * width, (f - self.base) as usize * width);
+                if f >= alone.0 && f < alone.1 {
+                    // Alone, as it is, sample for sample.
+                    let until = to.min(alone.1);
+                    let n = (until - f) as usize * width;
+                    self.mix[m..m + n].copy_from_slice(&samples[s..s + n]);
+                    f = until;
+                } else {
+                    let gain = fades.gain(f);
+                    for (mixed, sample) in self.mix[m..m + width].iter_mut().zip(&samples[s..s + width]) {
+                        *mixed += gain * sample;
+                    }
+                    f += 1;
+                }
+            }
+        }
+        // The part plays on from where these end, and the next comes in where it plays alone to.
+        self.settled = self.settled.max(end.min(alone.1));
+    }
+
+    /// Starts reading the `k`th part, unless it has no sound.
     #[allow(deprecated)]
-    fn open(&self, span: &Span) -> Result<Option<Reading>> {
-        let more = if span.retimed() { (span.to + (MARGIN as f64 * span.rate) as i64).min(self.end.max(span.to)) } else { span.to };
-        // At its own speed, where it plays.
-        let read = Span::new(span.from, more, 1.0, span.at);
+    fn open(&self, k: usize) -> Result<Option<Reading>> {
+        let (span, fades) = (&self.spans[k], self.fades(k));
+        let speed = span.speed();
+        // The ticks of the take that `frames` of the new file play, at the part's speed.
+        let take = |frames: i64| (frames as f64 / self.rate * TICKS as f64 * speed).round() as i64;
+        let past = if span.retimed() { take(fades.tail).max((MARGIN as f64 * speed) as i64) } else { take(fades.tail) };
+        let (from, to) = ((span.from - take(fades.head)).max(0), (span.to + past).min(self.end.max(span.to)));
+        // At its own speed, where it is in the take.
+        let read = Span::new(from, to, 1.0, from);
         let composition = compose(self.source, &[read])?;
         let audio_type = key(unsafe { AVMediaTypeAudio }, "audio")?;
         let sounds = tracks(&*unsafe { composition.tracksWithMediaType(audio_type) });
@@ -713,12 +782,13 @@ impl<'a> Sounds<'a> {
             return Err(Error::new(ACTION, "the sound can’t be read"));
         }
         unsafe { reader.addOutput(&output) };
-        let played = if span.retimed() { Played::Stretched(Stretch::new(output, self.rate, span.rate, self.channels)?) } else { Played::Straight(output) };
+        let played = if span.retimed() { Played::Stretched(Stretch::new(output, self.rate, speed, self.channels)?) } else { Played::Straight(output) };
         unsafe { reader.setTimeRange(CMTimeRange { start: time(read.at), duration: time(read.len) }) };
         if !unsafe { reader.startReading() } {
             return Err(Error::new(ACTION, said(unsafe { reader.error() }).unwrap_or_else(|| "macOS can’t read the sound".into())));
         }
-        Ok(Some(Reading { reader, played, first: self.frame(span.at), last: self.frame(span.at + span.len) }))
+        let (start, rate, channels) = (self.frame(span.from), self.rate, self.channels as usize);
+        Ok(Some(Reading { reader, played, fades, start, speed, rate, channels, at: None }))
     }
 
     /// Stops reading the part being read.
@@ -728,12 +798,14 @@ impl<'a> Sounds<'a> {
         }
     }
 
-    /// A buffer of `frames` from where the sound has reached, at most [`SLICE`] of them: those
-    /// `samples`, interleaved, or silence.
-    fn made(&mut self, samples: Option<&[f32]>, frames: i64) -> Result<Retained<CMSampleBuffer>> {
+    /// The next run of sound in a buffer, or none once the parts end.
+    fn buffer(&mut self) -> Result<Option<Retained<CMSampleBuffer>>> {
+        let Some((at, samples)) = self.next()? else { return Ok(None) };
+        if self.format.is_none() {
+            self.format = Some(float_format(self.rate, self.channels)?);
+        }
         let format = self.format.as_ref().ok_or(Error::new(ACTION, "the sound’s format can’t be read"))?;
-        let frames = frames.min(SLICE as i64);
-        let bytes = frames as usize * 4 * self.channels as usize;
+        let bytes = samples.len() * 4;
         let lost = || Error::new(ACTION, "macOS couldn’t make room for the sound");
         let mut block: *mut CMBlockBuffer = ptr::null_mut();
         let status = unsafe {
@@ -743,22 +815,16 @@ impl<'a> Sounds<'a> {
         };
         // SAFETY: made just now, with a retain this takes over.
         let block = NonNull::new(block).filter(|_| status == 0).map(|b| unsafe { CFRetained::from_raw(b) }).ok_or_else(lost)?;
-        let filled = match samples.filter(|s| s.len() * 4 >= bytes) {
-            Some(samples) => unsafe { CMBlockBuffer::replace_data_bytes(NonNull::from(samples).cast(), &block, 0, bytes) },
-            None => unsafe { CMBlockBuffer::fill_data_bytes(0, &block, 0, bytes) },
-        };
-        if filled != 0 {
+        if unsafe { CMBlockBuffer::replace_data_bytes(NonNull::from(samples.as_slice()).cast(), &block, 0, bytes) } != 0 {
             return Err(lost());
         }
-        let at = unsafe { CMTime::new(self.reached, self.rate.round() as i32) };
+        let (frames, at) = ((samples.len() / self.channels as usize) as isize, unsafe { CMTime::new(at, self.rate.round() as i32) });
         let mut sample: *mut CMSampleBuffer = ptr::null_mut();
         let status = unsafe {
-            CMAudioSampleBufferCreateReadyWithPacketDescriptions(None, &block, format, frames as isize, at, ptr::null(), NonNull::from(&mut sample))
+            CMAudioSampleBufferCreateReadyWithPacketDescriptions(None, &block, format, frames, at, ptr::null(), NonNull::from(&mut sample))
         };
         // SAFETY: as the block.
-        let sample = (status == 0).then(|| unsafe { Retained::from_raw(sample) }).flatten().ok_or_else(lost)?;
-        self.reached += frames;
-        Ok(sample)
+        (status == 0).then(|| unsafe { Retained::from_raw(sample) }).flatten().ok_or_else(lost).map(Some)
     }
 }
 
@@ -768,13 +834,49 @@ impl Drop for Sounds<'_> {
     }
 }
 
-/// The `count` frames of `sample` from `skip` on.
-fn trim(sample: &CMSampleBuffer, skip: i64, count: i64) -> Result<Retained<CMSampleBuffer>> {
-    let mut part: *mut CMSampleBuffer = ptr::null_mut();
-    let range = CFRange { location: skip as isize, length: count as isize };
-    let status = unsafe { CMSampleBuffer::copy_sample_buffer_for_range(None, sample, range, NonNull::from(&mut part)) };
-    // SAFETY: a copy made just now, with a retain this takes over.
-    (status == 0).then(|| unsafe { Retained::from_raw(part) }).flatten().ok_or(Error::new(ACTION, "macOS couldn’t cut the sound"))
+/// The format of the sound [`Sounds`] gives: interleaved float at `rate`, mono or stereo.
+fn float_format(rate: f64, channels: u32) -> Result<CFRetained<CMFormatDescription>> {
+    let bytes = 4 * channels;
+    let stream = AudioStreamBasicDescription {
+        mSampleRate: rate,
+        mFormatID: kAudioFormatLinearPCM,
+        mFormatFlags: kAudioFormatFlagsNativeFloatPacked,
+        mBytesPerPacket: bytes,
+        mFramesPerPacket: 1,
+        mBytesPerFrame: bytes,
+        mChannelsPerFrame: channels,
+        mBitsPerChannel: 32,
+        mReserved: 0,
+    };
+    // SAFETY: plain data, all of it valid zeroed.
+    let mut layout: AudioChannelLayout = unsafe { std::mem::zeroed() };
+    layout.mChannelLayoutTag = if channels == 1 { kAudioChannelLayoutTag_Mono } else { kAudioChannelLayoutTag_Stereo };
+    let mut format: *const CMFormatDescription = ptr::null();
+    let status = unsafe {
+        CMAudioFormatDescriptionCreate(
+            None, NonNull::from(&stream), size_of::<AudioChannelLayout>(), &layout, 0, ptr::null(), None, NonNull::from(&mut format),
+        )
+    };
+    // SAFETY: made just now, with a retain this takes over.
+    NonNull::new(format.cast_mut())
+        .filter(|_| status == 0)
+        .map(|f| unsafe { CFRetained::from_raw(f) })
+        .ok_or(Error::new(ACTION, "macOS couldn’t describe the sound"))
+}
+
+/// Copies `sample`'s sound, interleaved float in `channels`, into `into`, and says whether it
+/// could.
+fn copy_samples(sample: &CMSampleBuffer, channels: usize, into: &mut Vec<f32>) -> bool {
+    into.clear();
+    let Some(data) = (unsafe { sample.data_buffer() }) else { return true };
+    let width = 4 * channels;
+    let bytes = unsafe { data.data_length() } / width * width;
+    into.resize(bytes / 4, 0.0);
+    if bytes > 0 && unsafe { data.copy_data_bytes(0, bytes, NonNull::from(into.as_mut_slice()).cast()) } != 0 {
+        into.clear();
+        return false;
+    }
+    true
 }
 
 /// Reads the composition's `sounds` as interleaved float at `rate`, mixed to `channels`.
@@ -824,8 +926,8 @@ struct Pull {
     read: Vec<f32>,
     pulled: usize,
     channels: usize,
-    /// The format it's read in.
-    format: Option<CFRetained<CMFormatDescription>>,
+    /// Where in the take, in seconds, the first sound it read was.
+    begun: Option<f64>,
     /// Whether the reader has given all it will.
     ended: bool,
 }
@@ -849,7 +951,7 @@ impl Stretch {
         let mut unit: AudioUnit = ptr::null_mut();
         check("play sound at another speed", unsafe { AudioComponentInstanceNew(component, NonNull::from(&mut unit)) })?;
         let channels = channels.clamp(1, 2) as usize;
-        let pull = Box::new(Pull { output, read: Vec::new(), pulled: 0, channels, format: None, ended: false });
+        let pull = Box::new(Pull { output, read: Vec::new(), pulled: 0, channels, begun: None, ended: false });
         let mut stretch = Stretch { unit, pull, skip: 0, time: 0.0, planes: vec![0.0; SLICE * channels], played: Vec::new(), channels };
         // From here, dropping it disposes of the unit.
         let format = AudioStreamBasicDescription {
@@ -947,21 +1049,17 @@ impl Pull {
                 self.ended = true;
                 break;
             };
-            if self.format.is_none() {
-                self.format = unsafe { sample.format_description() };
-            }
-            let Some(data) = (unsafe { sample.data_buffer() }) else { continue };
-            let width = 4 * self.channels;
-            let bytes = unsafe { data.data_length() } / width * width;
-            if bytes == 0 {
-                continue;
-            }
-            self.read.resize(bytes / 4, 0.0);
-            if unsafe { data.copy_data_bytes(0, bytes, NonNull::from(self.read.as_mut_slice()).cast()) } != 0 {
+            self.pulled = 0;
+            if !copy_samples(&sample, self.channels, &mut self.read) {
                 self.ended = true;
                 break;
             }
-            self.pulled = 0;
+            if self.read.is_empty() {
+                continue;
+            }
+            if self.begun.is_none() {
+                self.begun = Some(seconds(unsafe { sample.presentation_time_stamp() }));
+            }
             return true;
         }
         false
@@ -990,7 +1088,7 @@ unsafe extern "C-unwind" fn pull_sound(
     let (frames, channels) = (frames as usize, pull.channels);
     let mut done = 0;
     while done < frames {
-        let left = pull.read.len() / channels - pull.pulled;
+        let left = (pull.read.len() / channels).saturating_sub(pull.pulled);
         if left == 0 {
             if pull.more() {
                 continue;
@@ -1331,7 +1429,7 @@ mod tests {
         file.extend(b"data");
         file.extend(data.to_le_bytes());
         for n in 0..frames {
-            let sample = (n as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.25;
+            let sample = ((n as f64 * 440.0 / 48_000.0).fract() * std::f64::consts::TAU).sin() as f32 * 0.25;
             file.extend(sample.to_le_bytes());
             file.extend(sample.to_le_bytes());
         }
@@ -1388,8 +1486,9 @@ mod tests {
         let (source, file) = (wav_samples(&files.0.unwrap()), files.1.unwrap());
         let cut = wav_samples(&file);
         assert_eq!(cut.len(), 180_000 * 2, "3.75 s of stereo frames");
-        // The part at its own speed is the take's own samples, every one.
-        assert!(cut[24_000 * 2..72_000 * 2] == source[48_000 * 2..96_000 * 2], "the part at its own speed changed");
+        // The part at its own speed is the take's own samples, every one, but the 5 ms each end
+        // it crosses its neighbours in.
+        assert!(cut[24_240 * 2..71_760 * 2] == source[48_240 * 2..95_760 * 2], "the part at its own speed changed");
         // The tone plays throughout: no 10 ms of it goes quiet, at any speed or where they meet.
         for (n, block) in cut.chunks(480 * 2).enumerate() {
             let peak = block.iter().fold(0.0f32, |m, s| m.max(s.abs()));
@@ -1397,6 +1496,48 @@ mod tests {
         }
         // And it comes out the same every time.
         assert!(file == files.2.unwrap(), "two cuts of the same parts differ");
+    }
+
+    /// The most a channel of `samples`, interleaved stereo, moves from one frame to the next.
+    fn steepest(samples: &[f32]) -> f32 {
+        samples.windows(3).step_by(2).map(|w| (w[2] - w[0]).abs()).fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn parts_cross_where_they_meet_so_a_cut_never_clicks() {
+        let dir = std::env::temp_dir().join(format!("medio-cut-cross-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let from = dir.join("take.wav");
+        float_wav(&from, 4.0);
+        // From the tone at its highest, frame 48,027, to it at its lowest, frame 120,082: cut
+        // straight, it would leap half its range at once.
+        let (peak, trough) = (48_027.0 / 48_000.0, 120_082.0 / 48_000.0);
+        let cuts = [
+            ("cut.wav", vec![Part { start: 0.0, end: peak, rate: 1.0 }, Part { start: trough, end: 3.5, rate: 1.0 }]),
+            ("faster.wav", vec![Part { start: 0.0, end: peak, rate: 1.0 }, Part { start: trough, end: 3.5, rate: 2.0 }]),
+            ("on.wav", vec![Part { start: 0.0, end: 1.0, rate: 1.0 }, Part { start: 1.0, end: 2.0, rate: 1.0 }]),
+        ];
+        let made: Vec<_> = cuts.iter().map(|(name, parts)| cut(&from, &dir.join(name), parts, Reencode::default(), |_| {})).collect();
+        let files: Vec<_> = cuts.iter().map(|(name, _)| std::fs::read(dir.join(name))).collect();
+        let source = std::fs::read(&from).map(|f| wav_samples(&f));
+        let _ = std::fs::remove_dir_all(&dir);
+        for m in made {
+            m.unwrap();
+        }
+        let source = source.unwrap();
+        let [cut, faster, on] = [0, 1, 2].map(|k| wav_samples(files[k].as_ref().unwrap()));
+        // A tone this loud moves at most 0.0144 a frame by itself.
+        assert!(steepest(&source) < 0.0145);
+        assert_eq!(cut.len(), (48_027 + 47_918) * 2);
+        assert!(steepest(&cut) < 0.02, "it leaps {} where the parts meet", steepest(&cut));
+        // Either side of the 10 ms they cross in, each is the take's own samples.
+        assert!(cut[..47_787 * 2] == source[..47_787 * 2], "the first part changed");
+        assert!(cut[48_267 * 2..] == source[120_322 * 2..168_000 * 2], "the second part changed");
+        assert_eq!(faster.len(), (48_027 + 23_959) * 2);
+        assert!(faster[..47_787 * 2] == source[..47_787 * 2], "the first part changed");
+        assert!(steepest(&faster[47_000 * 2..49_000 * 2]) < 0.03, "it leaps {} into the faster part", steepest(&faster[47_000 * 2..49_000 * 2]));
+        // Parts that follow on in the take meet as they were, crossing nothing.
+        assert!(on == source[..96_000 * 2], "parts that follow on changed");
     }
 
     #[test]
