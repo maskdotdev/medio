@@ -950,6 +950,8 @@ pub struct State {
     pub area_shot_of: Option<(u32, u32, u32)>,
     pub rec: Rec,
     pub scope: Scope,
+    /// What the microphone hears at rest, under Microphone's name (`State::listen_to`).
+    pub listen: crate::listen::Listen,
     pub library: Vec<Recording>,
     pub playback: Option<Playback>,
     /// Pointer position over the detail waveform while scrubbing, 0..1.
@@ -1269,6 +1271,7 @@ pub fn init() -> State {
         area_shot_of: None,
         rec: Rec::Idle,
         scope: Scope::new(),
+        listen: crate::listen::Listen::new(),
         library: Vec::new(),
         playback: None,
         scrub: None,
@@ -1841,6 +1844,21 @@ impl State {
             Some(uid) => self.inputs.iter().find(|i| &i.uid == uid),
             None => self.inputs.iter().find(|i| i.default).or_else(|| self.inputs.first()),
         }
+    }
+
+    /// The microphone Microphone's waveform hears at rest: only on the Record page with nothing
+    /// recording, once macOS has said Medio may hear it, since opening it unasked would ask. Never
+    /// a Bluetooth one, which would put what it plays into call quality while the page shows, nor
+    /// one that couldn't be heard, until the inputs change.
+    pub fn listen_to(&self) -> Option<&InputDevice> {
+        let at_rest = self.screen == Screen::Record && matches!(self.rec, Rec::Idle) && !self.quitting && !self.mic_asking;
+        if !at_rest || self.prefs.kind != Kind::Audio || self.mode != Mode::Mic {
+            return None;
+        }
+        if self.mic_permission != Permission::Granted || self.mic_missing() {
+            return None;
+        }
+        self.mic().filter(|m| !m.bluetooth && self.listen.failed.as_ref() != Some(&m.uid))
     }
 
     /// The display picked from the menu is no longer connected.
@@ -5112,6 +5130,43 @@ impl State {
     // Frame loop
 
     /// Applies worker results and steps the scope. True when the view must rebuild.
+    /// Opens the microphone Microphone's waveform hears while it shows in a window that can be
+    /// seen, lets it go as soon as it doesn't, and draws what it heard since the last frame.
+    /// Scenes and `--demo` hear a scripted voice, and open nothing.
+    fn follow_listen(&mut self, seen: bool, t: f64, tx: &mut Tx) {
+        let want = self.listen_to().filter(|_| seen).map(|m| m.uid.clone());
+        if self.listen.on.as_ref().map(|(uid, _)| uid) != want.as_ref() {
+            if let Some(monitor) = self.listen.stop() {
+                self.engine.unlisten(monitor);
+            }
+            if let Some(uid) = want {
+                if !self.demo {
+                    self.engine.listen(uid.clone());
+                }
+                self.listen.on = Some((uid, None));
+            }
+        }
+        if self.listen.on.is_none() {
+            return;
+        }
+        if self.demo {
+            self.listen.hear_demo(t, 8.0);
+        } else if let Some((uid, Some(monitor))) = &self.listen.on {
+            // Unplugged as it was heard: the waveform goes until the inputs change.
+            if monitor.error().is_some() {
+                let uid = uid.clone();
+                if let Some(monitor) = self.listen.stop() {
+                    self.engine.unlisten(monitor);
+                }
+                self.listen.failed = Some(uid);
+                return;
+            }
+            self.listen.hear();
+        }
+        self.listen.draw(t);
+        tx.wake_after(std::time::Duration::ZERO);
+    }
+
     pub fn poll(&mut self, t: f64, tx: &mut Tx) -> bool {
         let was = self.clock;
         self.clock = t;
@@ -5382,6 +5437,8 @@ impl State {
             }
             tx.wake_after(std::time::Duration::ZERO);
         }
+
+        self.follow_listen(seen, t, tx);
 
         if let Some(p) = &self.playback {
             let time = p.player.time();
@@ -5808,8 +5865,25 @@ impl State {
                 self.apps = apps;
             }
             Msg::Permission(p) => self.permission = p,
-            Msg::Inputs(inputs) => self.inputs = inputs,
-            Msg::MicPermission(p) => self.mic_permission = p,
+            Msg::Inputs(inputs) => {
+                // A microphone that couldn't be heard is tried again as the inputs change.
+                self.listen.failed = None;
+                self.inputs = inputs;
+            }
+            Msg::MicPermission(p) => {
+                self.listen.failed = None;
+                self.mic_permission = p;
+            }
+            Msg::Listening(uid, monitor) => match (&mut self.listen.on, monitor) {
+                (Some((on, slot @ None)), Ok(monitor)) if *on == uid => *slot = Some(monitor),
+                (Some((on, None)), Err(_)) if *on == uid => {
+                    self.listen.stop();
+                    self.listen.failed = Some(uid);
+                }
+                // No longer wanted by the time it opened.
+                (_, Ok(monitor)) => self.engine.unlisten(monitor),
+                (_, Err(_)) => {}
+            },
             Msg::MicAnswered(granted) => {
                 self.mic_asking = false;
                 self.mic_permission = medio_tap::mic_permission();

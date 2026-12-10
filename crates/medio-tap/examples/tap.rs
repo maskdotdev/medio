@@ -10,6 +10,7 @@
 //! cargo run -p medio-tap --example tap -- inputs
 //! cargo run -p medio-tap --example tap -- record 5 /tmp/mic.m4a --mic           # the Mac's input
 //! cargo run -p medio-tap --example tap -- record 5 /tmp/mic.wav --mic BuiltInMicrophoneDevice
+//! cargo run -p medio-tap --example tap -- listen 5 [uid]                       # levels, no file
 //! ```
 //!
 //! Run from a terminal, the microphone is asked for in the terminal's name.
@@ -32,7 +33,8 @@ fn main() {
         Some("inputs") => {
             for input in medio_tap::list_inputs().expect("list inputs") {
                 let state = if input.default { "*" } else { " " };
-                println!("{state} {:<36} {:<48} {} ch", input.name, input.uid, input.channels);
+                let bluetooth = if input.bluetooth { " · Bluetooth" } else { "" };
+                println!("{state} {:<36} {:<48} {} ch{bluetooth}", input.name, input.uid, input.channels);
             }
         }
         Some("permission") => {
@@ -102,7 +104,23 @@ fn main() {
                 finished.dropped_frames
             );
         }
-        _ => eprintln!("usage: tap list | inputs | permission | record <seconds> <path> [--lossless] [--kbps N] [--depth 16|24|32] [--rate HZ] [--mono] [--mic [uid] | app-key...]"),
+        Some("listen") => {
+            let seconds: f64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(5.0);
+            let monitor = medio_tap::Monitor::start(args.get(2).map(String::as_str)).expect("start");
+            let (start, mut peaks) = (Instant::now(), Vec::new());
+            while start.elapsed().as_secs_f64() < seconds {
+                std::thread::sleep(Duration::from_millis(200));
+                monitor.take_peaks(&mut peaks);
+                let level = medio_tap::display_level(monitor.levels().peak[0]);
+                println!("{:<40} {}", "#".repeat((level * 40.0) as usize), peaks.len());
+                if let Some(e) = monitor.error() {
+                    println!("stopped: {e}");
+                    break;
+                }
+            }
+            println!("heard {:.2}s, {} peaks", monitor.levels().seconds, peaks.len());
+        }
+        _ => eprintln!("usage: tap list | inputs | permission | listen <seconds> [uid] | record <seconds> <path> [--lossless] [--kbps N] [--depth 16|24|32] [--rate HZ] [--mono] [--mic [uid] | app-key...]"),
     }
 }
 

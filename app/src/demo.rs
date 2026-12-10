@@ -30,6 +30,27 @@ pub fn peak(i: usize, seed: u32) -> f32 {
     (phrase * (0.72 * kick * kick + 0.1 * n * n + 0.05 * n) + 0.002).clamp(0.0, 1.0)
 }
 
+/// One peak of someone talking into a microphone: syllables in phrases, a breath between them,
+/// and the room's hiss under it all.
+pub fn voice(i: usize) -> f32 {
+    let t = i as f32 / PEAKS_PER_SECOND as f32;
+    let n = noise(i, 11);
+    // Levels in dBFS, as a microphone meters them: hiss near −50, a stressed syllable near −8.
+    let hiss = -52.0 + 4.0 * noise(i, 7);
+    let phrase = t % 4.6;
+    let db = if phrase > 3.4 {
+        hiss
+    } else {
+        let syllable = (phrase * 4.1 + 0.4 * (t * 0.9).sin()).fract();
+        let shape = (syllable * std::f32::consts::PI).sin().powf(2.2);
+        // Words carry more or less weight, and the end of a phrase trails off.
+        let word = 0.35 + 0.65 * noise((t * 2.0) as usize, 23);
+        let trail = (1.0 - (phrase / 3.4).powi(4) * 0.5).max(0.0);
+        hiss.max(-50.0 + 44.0 * shape * word * trail + 4.0 * n)
+    };
+    10f32.powf(db / 20.0).clamp(0.0, 1.0)
+}
+
 /// A whole recording's display waveform: sections, a quiet bridge, a fade.
 fn wave(seed: u32) -> Vec<u8> {
     (0..WAVE_POINTS)
@@ -186,7 +207,7 @@ pub fn windows() -> Vec<WindowedApp> {
 
 /// The Mac's microphone (its input in Sound settings), a USB one and a two-input interface.
 pub fn inputs() -> Vec<InputDevice> {
-    let input = |uid: &str, name: &str, channels: u32, default: bool| InputDevice { uid: uid.into(), name: name.into(), channels, default };
+    let input = |uid: &str, name: &str, channels: u32, default: bool| InputDevice { uid: uid.into(), name: name.into(), channels, default, bluetooth: false };
     vec![
         input("BuiltInMicrophoneDevice", "MacBook Pro Microphone", 1, true),
         input("demo-usb-mic", "Shure MV7+", 1, false),

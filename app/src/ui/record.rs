@@ -5,6 +5,7 @@ use super::{EditingField, APPS, AREA, CHECK, CHEVRON_RIGHT, CIRCLE, CLOSE, COLUM
 use super::wave::Wave;
 use crate::engine::Msg;
 use crate::format;
+use crate::listen::{LISTEN_BARS, LISTEN_BAR_W, LISTEN_H, LISTEN_PITCH, LISTEN_SMALL_H};
 use crate::prefs::Kind;
 use crate::library::Recording;
 use crate::state::{Grid, METER_H, Mode, NoticeAction, Rec, RenameAt, SCOPE_BARS, SCOPE_BAR_W, SCOPE_H, SCOPE_PITCH, Signal, State};
@@ -790,23 +791,31 @@ fn chip(s: &State, l: &Look, key: &str, name: &str, path: Option<&Path>, status:
 
 /// The big tile and two lines that say what "everything" means.
 fn everything(l: &Look, key: &str, glyph: &'static rune::Icon, title: String, body: String) -> El {
+    everything_and(l, key, glyph, title, body, None)
+}
+
+/// [`everything`] with something at its end, which gives way to the words in a narrow card:
+/// they keep the width they need, and it takes what's left, up to its own width.
+fn everything_and(l: &Look, key: &str, glyph: &'static rune::Icon, title: String, body: String, end: Option<El>) -> El {
     let k = &l.k;
-    row()
+    let words = col()
+        .min_w(0.0)
+        .gap(3.0)
+        .child(text(title).font(k.ty.ui_medium).color(k.c.text_base))
+        // A sentence a line, as the larger forms set them, rather than one paragraph
+        // that leaves the second's last words alone under a full line.
+        .child(col().children(body.split_inclusive(". ").map(|sentence| text(sentence.trim_end().to_owned()).font(k.ty.small).color(k.c.text_muted).wrap())));
+    let row = row()
         .key(key.to_owned())
         .w_full()
         .gap(14.0)
         .center_y()
-        .child(row().size(44.0, 44.0).radius(11.0).center().fill(k.c.layer_03).child(icon(glyph, 22.0).color(k.c.icon_muted)))
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(3.0)
-                .child(text(title).font(k.ty.ui_medium).color(k.c.text_base))
-                // A sentence a line, as the larger forms set them, rather than one paragraph
-                // that leaves the second's last words alone under a full line.
-                .child(col().children(body.split_inclusive(". ").map(|sentence| text(sentence.trim_end().to_owned()).font(k.ty.small).color(k.c.text_muted).wrap()))),
-        )
+        .child(row().size(44.0, 44.0).radius(11.0).center().fill(k.c.layer_03).child(icon(glyph, 22.0).color(k.c.icon_muted)));
+    match end {
+        None => row.child(words.grow(1.0)),
+        // The end grows far faster than the gap before it, so it fills to its width first.
+        Some(end) => row.child(words.shrink()).child(el().grow(1.0).min_w(0.0).a11y_hidden()).child(end.grow(1000.0).min_w(0.0)),
+    }
 }
 
 fn hint(l: &Look, key: &str, message: &str) -> El {
@@ -868,7 +877,13 @@ fn source(s: &State, l: &Look, narrow: bool, compact: bool) -> El {
     let fill = fills(s);
     let mic = !screen && s.mode == Mode::Mic;
     // The large form needs the room for its picture and three lines; a short window keeps the row.
-    let large = fill && matches!(s.mode, Mode::EntireMac | Mode::Mic) && s.scope.room.get()[1] >= if screen { LARGE_MIN_SCREEN } else { LARGE_MIN };
+    // Microphone's waveform needs its own room under the words; without it, the row shows it small.
+    let least = match () {
+        _ if screen => LARGE_MIN_SCREEN,
+        _ if mic && s.listen_to().is_some() => LARGE_MIN + LISTEN_H + 14.0,
+        _ => LARGE_MIN,
+    };
+    let large = fill && matches!(s.mode, Mode::EntireMac | Mode::Mic) && s.scope.room.get()[1] >= least;
     let trailing = if screen {
         Some(display_picker(s, l))
     } else if mic {
@@ -1197,6 +1212,8 @@ const LARGE_MIN: f32 = 172.0;
 const LARGE_MIN_SCREEN: f32 = 136.0;
 /// The widest the large form's words run.
 const LARGE_TEXT_W: f32 = 520.0;
+/// The microphone's waveform at the end of the row a short window shows.
+const LISTEN_SMALL_W: f32 = 168.0;
 
 /// The large form of an Entire source: a picture, a title and what it means, centred in the card.
 /// The body comes as its sentences, one a line, so it never leaves a word alone on the last line.
@@ -1317,9 +1334,42 @@ fn mic_large(s: &State, l: &Look) -> El {
         .a11y_hidden()
         .child(icon(if gone { &WARNING } else { &MIC }, 28.0).color(if gone { k.c.warning.icon } else { k.c.icon_muted }));
     let (title, body) = mic_words(s);
-    let under = (!gone && s.prefs.mic.is_none())
+    let follows = (!gone && s.prefs.mic.is_none())
         .then(|| text("The input chosen in System Settings › Sound").key("mic-follows").font(k.ty.small).color(k.c.text_muted));
+    let hears = s.listen_to().map(|m| listening(s, l, "listen", LISTEN_H, &m.name).w_full().max_w(LARGE_TEXT_W).mt(14.0));
+    let under = match (follows, hears) {
+        (None, None) => None,
+        (follows, hears) => Some(col().w_full().items_center().children(follows).children(hears)),
+    };
     large(l, "microphone", tile, title, &body, under)
+}
+
+/// What the microphone hears at rest (`State::listen_to`), `h` tall: the newest on the right and
+/// the oldest fading out on the left, as a take's scope draws it, in grey until a take turns it red.
+/// The bars move without the view being built again (`Listen::draw`). The caller sets its width.
+fn listening(s: &State, l: &Look, key: &str, h: f32, name: &str) -> El {
+    s.listen.set_height(h);
+    let bars = (0..LISTEN_BARS).map(|i| {
+        el().key(format!("{key}-{i}"))
+            .radius(1.0)
+            .fill(l.wave_rest)
+            .absolute(i as f32 * LISTEN_PITCH, 0.0)
+            .size(LISTEN_BAR_W, h)
+            .live_rect(&s.listen.bars[i])
+    });
+    let strip = el()
+        .key(format!("{key}-strip"))
+        .pin(None, Some(0.0), Some(0.0), None)
+        .w(LISTEN_BARS as f32 * LISTEN_PITCH)
+        .h(h)
+        .live_offset(&s.listen.strip)
+        .children(bars);
+    el().key(key.to_owned())
+        .h(h)
+        .clip_fade((h * 1.5).min(96.0), 0.0, 0.0, 0.0)
+        .child(strip)
+        .role("img")
+        .label(format!("What {name} hears now"))
 }
 
 /// Entire Screen at rest: the displays as they're arranged, the chosen one marked, each with the
@@ -2221,7 +2271,8 @@ fn audio_body(s: &State, l: &Look) -> El {
         Mode::Mic => {
             let gone = s.mic().is_none() || s.mic_missing();
             let (title, body) = mic_words(s);
-            everything(l, "microphone", if gone { &WARNING } else { &MIC }, title, body.join(" "))
+            let hears = s.listen_to().map(|m| listening(s, l, "listen", LISTEN_SMALL_H, &m.name).max_w(LISTEN_SMALL_W));
+            everything_and(l, "microphone", if gone { &WARNING } else { &MIC }, title, body.join(" "), hears)
         }
         Mode::EntireMac => everything(
             l,

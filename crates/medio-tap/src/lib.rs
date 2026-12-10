@@ -22,7 +22,7 @@ mod mac;
 
 #[cfg(target_os = "macos")]
 pub use mac::{
-    Capture, Levels, analyze, app_bundle, list_apps, list_inputs, mic_permission, permission,
+    Capture, Levels, Monitor, analyze, app_bundle, list_apps, list_inputs, mic_permission, permission,
     request_mic_permission, request_permission,
 };
 
@@ -54,6 +54,9 @@ pub struct InputDevice {
     pub channels: u32,
     /// The Mac's input in System Settings › Sound now.
     pub default: bool,
+    /// A Bluetooth headset or AirPods: hearing its microphone puts what it plays into call
+    /// quality for as long as it's heard.
+    pub bluetooth: bool,
 }
 
 /// What to record.

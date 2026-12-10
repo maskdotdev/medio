@@ -173,6 +173,8 @@ pub enum Msg {
     MicPermission(Permission),
     /// macOS's answer to Record asking for the microphone: a yes starts the take it was asked for.
     MicAnswered(bool),
+    /// Microphone's waveform at rest has its device open (`Engine::listen`), by uid, or couldn't.
+    Listening(String, Result<Box<medio_tap::Monitor>, medio_tap::Error>),
     /// Whether screen recording is allowed, and the displays there are.
     Screen(bool, Vec<Display>),
     Windows(Vec<WindowedApp>),
@@ -945,6 +947,21 @@ impl Engine {
     }
 
     /// [`Engine::start_audio`] for the screen: all of its display, or only `area` of it.
+    /// Opens a microphone to hear it at rest, off the UI thread, where a Bluetooth or USB device
+    /// can take a while to start: what comes of it is [`Msg::Listening`].
+    pub fn listen(&self, uid: String) {
+        let post = self.post();
+        spawn("medio-listen-open", move || {
+            let monitor = medio_tap::Monitor::start(Some(&uid)).map(Box::new);
+            post.send(Msg::Listening(uid, monitor));
+        });
+    }
+
+    /// Lets a microphone heard at rest go, off the UI thread, which stopping it can hold up.
+    pub fn unlisten(&self, monitor: Box<medio_tap::Monitor>) {
+        spawn("medio-listen-close", move || drop(monitor));
+    }
+
     pub fn start_screen(&self, target: medio_screen::Target, draft: Recording, settings: VideoSettings, area: Option<medio_screen::Area>) {
         let post = self.post();
         spawn("medio-start", move || {

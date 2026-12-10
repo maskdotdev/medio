@@ -33,6 +33,7 @@ use objc2_core_audio::{
     kAudioAggregateDeviceTapAutoStartKey, kAudioAggregateDeviceTapListKey,
     kAudioAggregateDeviceUIDKey, kAudioDevicePropertyDeviceIsAlive, kAudioDevicePropertyDeviceUID,
     kAudioDevicePropertyIsHidden, kAudioDevicePropertyNominalSampleRate, kAudioDevicePropertyStreams,
+    kAudioDevicePropertyTransportType, kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE,
     kAudioHardwareBadDeviceError, kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDevices,
     kAudioHardwarePropertyProcessObjectList, kAudioObjectPropertyElementMain, kAudioObjectPropertyName,
     kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeInput, kAudioObjectSystemObject,
@@ -443,7 +444,10 @@ pub fn list_inputs() -> Result<Vec<InputDevice>> {
             }
             let name = get_string(device, kAudioObjectPropertyName, "Reading a microphone").unwrap_or_default();
             let name = if name.is_empty() { uid.clone() } else { name };
-            Some(InputDevice { uid, name, channels, default: Some(device) == default })
+            let transport = unsafe { get::<u32>(device, kAudioDevicePropertyTransportType, "Reading a microphone") };
+            let bluetooth = transport
+                .is_ok_and(|t| t == kAudioDeviceTransportTypeBluetooth || t == kAudioDeviceTransportTypeBluetoothLE);
+            Some(InputDevice { uid, name, channels, default: Some(device) == default, bluetooth })
         })
         .collect())
 }
@@ -1139,6 +1143,116 @@ impl Drop for Capture {
     }
 }
 
+/// A microphone heard without recording it, for its levels before a take: nothing is written.
+/// macOS shows its microphone indicator while one runs. Dropping it lets the device go.
+pub struct Monitor {
+    hal: Hal,
+    meters: Arc<Meters>,
+    stop: Arc<AtomicBool>,
+    reader: Option<JoinHandle<()>>,
+    sample_rate: f64,
+}
+
+// As for `Capture`: the feed pointer is touched only by the IO thread and by `Hal::shutdown`.
+unsafe impl Send for Monitor {}
+
+impl Monitor {
+    /// Starts hearing the input with `uid`, or the Mac's input now.
+    pub fn start(uid: Option<&str>) -> Result<Monitor> {
+        let mut hal = Hal::default();
+        let (sample_rate, _) = open_input(&mut hal, uid)?;
+        let device = hal.device;
+        // A second's room: nothing waits on a disk here.
+        let (producer, consumer) = rtrb::RingBuffer::new((sample_rate * 2.0) as usize);
+        let meters = Arc::new(Meters::default());
+        hal.feed = Box::into_raw(Box::new(Feed { producer, meters: meters.clone() }));
+        check(
+            unsafe {
+                AudioDeviceCreateIOProcID(hal.device, Some(io_proc), hal.feed.cast(), NonNull::from(&mut hal.proc_id))
+            },
+            "Connecting to the microphone",
+        )?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let reader = {
+            let (meters, stop) = (meters.clone(), stop.clone());
+            std::thread::Builder::new()
+                .name("medio-listen".into())
+                .spawn(move || listen_loop(consumer, sample_rate, &meters, &stop, device))
+                .map_err(|_| Error::new("Starting the meter", -1))?
+        };
+        let mut monitor = Monitor { hal, meters, stop, reader: Some(reader), sample_rate };
+        check(unsafe { AudioDeviceStart(monitor.hal.device, monitor.hal.proc_id) }, "Hearing the microphone")?;
+        monitor.hal.running = true;
+        Ok(monitor)
+    }
+
+    /// The meter peaks since the last call, and how much has been heard.
+    pub fn levels(&self) -> Levels {
+        let take = |i: usize| f32::from_bits(self.meters.peak[i].swap(0, Ordering::AcqRel));
+        Levels {
+            peak: [take(0), take(1)],
+            seconds: self.meters.frames.load(Ordering::Acquire) as f64 / self.sample_rate,
+            heard_signal: self.meters.heard.load(Ordering::Acquire),
+            flowing: self.meters.callbacks.load(Ordering::Acquire) > 0,
+            dropped_frames: self.meters.dropped.load(Ordering::Acquire),
+        }
+    }
+
+    /// Moves the waveform peaks heard since the last call onto `out`, one per
+    /// 1/[`PEAKS_PER_SECOND`](crate::PEAKS_PER_SECOND) s: none are kept, however long it runs.
+    pub fn take_peaks(&self, out: &mut Vec<f32>) {
+        if let Ok(mut peaks) = self.meters.peaks.lock() {
+            out.append(&mut peaks);
+        }
+    }
+
+    /// Why it stopped hearing the microphone: unplugged, usually.
+    pub fn error(&self) -> Option<Error> {
+        self.meters.error.lock().ok().and_then(|e| e.clone())
+    }
+}
+
+impl Drop for Monitor {
+    fn drop(&mut self) {
+        self.hal.shutdown();
+        self.stop.store(true, Ordering::Release);
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+/// [`write_loop`] without a file: measures what the microphone hears until stopped or unplugged.
+fn listen_loop(mut consumer: rtrb::Consumer<f32>, sample_rate: f64, meters: &Meters, stop: &AtomicBool, device: AudioObjectID) {
+    let mut scratch: Vec<f32> = Vec::new();
+    let mut accumulator = PeakAccumulator::new(sample_rate);
+    let mut new_peaks = Vec::new();
+    let mut last_look = Instant::now();
+    while !stop.load(Ordering::Acquire) {
+        let available = consumer.slots() & !1;
+        if available > 0 {
+            let chunk = consumer.read_chunk(available).expect("slots were counted");
+            let (first, second) = chunk.as_slices();
+            scratch.clear();
+            scratch.extend_from_slice(first);
+            scratch.extend_from_slice(second);
+            chunk.commit_all();
+            measure(&scratch, meters, &mut accumulator, &mut new_peaks);
+            meters.frames.fetch_add((scratch.len() / 2) as u64, Ordering::AcqRel);
+        }
+        if last_look.elapsed() >= FOLLOW_EVERY {
+            if !alive(device) {
+                if let Ok(mut slot) = meters.error.lock() {
+                    slot.get_or_insert(Error::new("Hearing the microphone", kAudioHardwareBadDeviceError));
+                }
+                return;
+            }
+            last_look = Instant::now();
+        }
+        std::thread::sleep(Duration::from_millis(8));
+    }
+}
+
 /// What the writer looks after as it runs.
 enum Watch {
     Tap(Follow),
@@ -1179,6 +1293,29 @@ impl Follow {
     }
 }
 
+/// Takes in a stretch of interleaved stereo for the interface: each channel's loudest sample for
+/// the meters, whether anything was heard, and the waveform's peaks.
+fn measure(samples: &[f32], meters: &Meters, accumulator: &mut PeakAccumulator, new_peaks: &mut Vec<f32>) {
+    let mut peak = [0f32; 2];
+    for frame in samples.as_chunks::<2>().0 {
+        peak[0] = peak[0].max(frame[0].abs());
+        peak[1] = peak[1].max(frame[1].abs());
+    }
+    for (slot, value) in meters.peak.iter().zip(peak) {
+        slot.fetch_max(value.min(1.0).to_bits(), Ordering::AcqRel);
+    }
+    if peak[0].max(peak[1]) > 1.0e-6 {
+        meters.heard.store(true, Ordering::Release);
+    }
+    accumulator.push_stereo(samples, new_peaks);
+    if !new_peaks.is_empty() {
+        if let Ok(mut peaks) = meters.peaks.lock() {
+            peaks.append(new_peaks);
+        }
+        new_peaks.clear();
+    }
+}
+
 fn write_loop(
     mut consumer: rtrb::Consumer<f32>,
     mut file: FileWriter,
@@ -1208,24 +1345,7 @@ fn write_loop(
             scratch.extend_from_slice(second);
             chunk.commit_all();
 
-            let mut peak = [0f32; 2];
-            for frame in scratch.as_chunks::<2>().0 {
-                peak[0] = peak[0].max(frame[0].abs());
-                peak[1] = peak[1].max(frame[1].abs());
-            }
-            for (slot, value) in meters.peak.iter().zip(peak) {
-                slot.fetch_max(value.min(1.0).to_bits(), Ordering::AcqRel);
-            }
-            if peak[0].max(peak[1]) > 1.0e-6 {
-                meters.heard.store(true, Ordering::Release);
-            }
-            accumulator.push_stereo(&scratch, &mut new_peaks);
-            if !new_peaks.is_empty() {
-                if let Ok(mut peaks) = meters.peaks.lock() {
-                    peaks.append(&mut new_peaks);
-                }
-                new_peaks.clear();
-            }
+            measure(&scratch, meters, &mut accumulator, &mut new_peaks);
             file.write(&mut scratch).map_err(fail)?;
             meters.frames.fetch_add((scratch.len() / 2) as u64, Ordering::AcqRel);
             continue;
