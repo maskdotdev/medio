@@ -1,11 +1,13 @@
-//! medio-tap records what a Mac plays.
+//! medio-tap records what a Mac plays, or what a microphone hears.
 //!
 //! It uses Core Audio process taps (macOS 14.4+): a private tap on either
 //! the whole system mix (minus Medio itself) or a mixdown of chosen apps,
 //! wrapped in a private aggregate device whose IO callback feeds a lock-free
-//! ring. A writer thread drains the ring into an audio file and keeps live
-//! levels and waveform peaks for the interface. No screen recording
-//! permission is involved; macOS asks once for "System Audio Recording".
+//! ring. A microphone feeds the same ring from its own device's callback. A
+//! writer thread drains the ring into an audio file and keeps live levels and
+//! waveform peaks for the interface. No screen recording permission is
+//! involved; macOS asks once for "System Audio Recording", or for the
+//! microphone.
 
 mod peaks;
 
@@ -19,7 +21,10 @@ use std::path::PathBuf;
 mod mac;
 
 #[cfg(target_os = "macos")]
-pub use mac::{Capture, Levels, analyze, app_bundle, list_apps, permission, request_permission};
+pub use mac::{
+    Capture, Levels, analyze, app_bundle, list_apps, list_inputs, mic_permission, permission,
+    request_mic_permission, request_permission,
+};
 
 /// An app that has registered with the audio system.
 ///
@@ -39,6 +44,18 @@ pub struct AppSource {
     pub playing: bool,
 }
 
+/// A device that records sound: the Mac's microphone, a headset, an audio interface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputDevice {
+    /// Core Audio's id for it, the same across launches and reconnects.
+    pub uid: String,
+    pub name: String,
+    /// Its input channels. The first two are recorded; one is heard on both sides.
+    pub channels: u32,
+    /// The Mac's input in System Settings › Sound now.
+    pub default: bool,
+}
+
 /// What to record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
@@ -46,6 +63,8 @@ pub enum Target {
     EntireMac,
     /// A mixdown of these apps, by [`AppSource::key`].
     Apps(Vec<String>),
+    /// An input device by [`InputDevice::uid`], or the Mac's input as the take starts.
+    Microphone(Option<String>),
 }
 
 /// The file the recording is written to.
@@ -250,7 +269,7 @@ pub struct Finished {
     pub dropped_frames: u64,
 }
 
-/// Whether Medio may record system audio.
+/// Whether Medio may record system audio, or the microphone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Permission {
     Granted,

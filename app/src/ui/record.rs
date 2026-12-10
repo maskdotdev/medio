@@ -1,7 +1,7 @@
 //! The Record page: what to record, a live scope, the timer and the button.
 //! The toolbar picks audio or screen and opens the quality settings.
 
-use super::{EditingField, APPS, AREA, CHECK, CHEVRON_RIGHT, CIRCLE, CLOSE, COLUMN, COPY, DISPLAY, LOCK, Look, PAUSE, PENCIL, PLAY, REMOVE, REVEAL, SEARCH, SHIELD, TRASH, TUNE, WARNING, WAVE, app_icon, srgb};
+use super::{EditingField, APPS, AREA, CHECK, CHEVRON_RIGHT, CIRCLE, CLOSE, COLUMN, COPY, DISPLAY, LOCK, Look, MIC, PAUSE, PENCIL, PLAY, REMOVE, REVEAL, SEARCH, SHIELD, TRASH, TUNE, WARNING, WAVE, app_icon, srgb};
 use super::wave::Wave;
 use crate::engine::Msg;
 use crate::format;
@@ -17,6 +17,7 @@ use std::path::Path;
 
 const AUDIO_SETTINGS_URL: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture";
 const SCREEN_SETTINGS_URL: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
+const MIC_SETTINGS_URL: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone";
 
 /// The rate estimates assume until a capture reports the Mac's own.
 const TYPICAL_RATE: f64 = 48_000.0;
@@ -32,7 +33,7 @@ pub fn kind_switch(s: &State, l: &Look) -> El {
     let mut seg = SegmentedControl::new(&["Audio", "Screen"], Some(current))
         .icon(0, &WAVE)
         .icon(1, &DISPLAY)
-        .help(0, "Record what your Mac plays")
+        .help(0, "Record what your Mac plays, or a microphone")
         .help(1, "Record the screen, with its sound")
         .label("Recording type")
         .fit();
@@ -611,6 +612,30 @@ fn banner(s: &State, l: &Look) -> Option<El> {
             .key("open-settings")
     };
     let (colors, glyph, title, body, action): (_, _, &str, &str, El) = match s.prefs.kind {
+        Kind::Audio if s.mode == Mode::Mic => match s.mic_permission {
+            Permission::Denied => (
+                &k.c.warning,
+                &WARNING,
+                "Medio can’t hear your microphone",
+                crate::state::MIC_WAY,
+                settings(MIC_SETTINGS_URL),
+            ),
+            Permission::Undetermined => (
+                &k.c.info,
+                &SHIELD,
+                "macOS asks once before the first recording",
+                "Medio needs the microphone. It listens only while the timer runs.",
+                neutral("Allow…")
+                    .on_press(|s: &mut State| {
+                        let post = s.engine.post();
+                        medio_tap::request_mic_permission(move |_| post.send(Msg::MicPermission(medio_tap::mic_permission())));
+                    })
+                    .build(k)
+                    .press_on_return()
+                    .key("allow"),
+            ),
+            Permission::Granted | Permission::Unknown => return None,
+        },
         Kind::Audio => match s.permission {
             Permission::Denied => (
                 &k.c.warning,
@@ -801,7 +826,8 @@ fn source(s: &State, l: &Look, narrow: bool, compact: bool) -> El {
     let seg = if screen {
         let at = match s.mode {
             Mode::EntireMac if s.area => 1,
-            Mode::EntireMac => 0,
+            // Screen has no Microphone source (`State::set_kind`).
+            Mode::EntireMac | Mode::Mic => 0,
             Mode::Apps => 2,
         };
         SegmentedControl::new(&["Entire Screen", "Area", "Apps"], Some(at))
@@ -817,34 +843,56 @@ fn source(s: &State, l: &Look, narrow: bool, compact: bool) -> El {
                 _ => s.set_mode(Mode::Apps),
             })
     } else {
-        SegmentedControl::new(&["Entire Mac", "Apps"], Some(if s.mode == Mode::EntireMac { 0 } else { 1 }))
+        let at = match s.mode {
+            Mode::EntireMac => 0,
+            Mode::Apps => 1,
+            Mode::Mic => 2,
+        };
+        SegmentedControl::new(&["Entire Mac", "Apps", "Microphone"], Some(at))
             .icon(0, &DISPLAY)
             .icon(1, &APPS)
+            .icon(2, &MIC)
             .help(0, "Record everything the Mac plays")
             .help(1, "Record only some apps, each with every window, tab and helper process")
-            .on_pick(|s: &mut State, i, _| s.set_mode(if i == 0 { Mode::EntireMac } else { Mode::Apps }))
+            .help(2, "Record a microphone, headset or audio interface, and none of what the Mac plays")
+            .on_pick(|s: &mut State, i, _| {
+                s.set_mode(match i {
+                    0 => Mode::EntireMac,
+                    1 => Mode::Apps,
+                    _ => Mode::Mic,
+                })
+            })
     }
     .label("Source")
     .fit();
     let fill = fills(s);
+    let mic = !screen && s.mode == Mode::Mic;
     // The large form needs the room for its picture and three lines; a short window keeps the row.
-    let large = fill && s.mode == Mode::EntireMac && s.scope.room.get()[1] >= if screen { LARGE_MIN_SCREEN } else { LARGE_MIN };
+    let large = fill && matches!(s.mode, Mode::EntireMac | Mode::Mic) && s.scope.room.get()[1] >= if screen { LARGE_MIN_SCREEN } else { LARGE_MIN };
     let trailing = if screen {
         Some(display_picker(s, l))
+    } else if mic {
+        Some(mic_picker(s, l))
     } else {
         // The large Entire Mac form lists what's playing itself.
         (!large).then(|| playing_now(s, l, narrow))
     };
-    // Where the display picker would clip its name beside the switch, it takes a row of its own.
-    // The name is measured whole by an unseen copy; the picker adds 52 pt of icon, chevron, gaps
-    // and padding.
-    let shown_name = if s.display_missing() { "Disconnected display".to_owned() } else { s.display().map_or(String::new(), |d| short_display(&d.name)) };
-    let measure = screen.then(|| text(shown_name).key("display-measure").font(l.k.ty.ui).nowrap().absolute(0.0, 0.0).opacity(0.0).inert().a11y_hidden());
+    // Where the display or microphone picker would clip its name beside the switch, it takes a
+    // row of its own. The name is measured whole by an unseen copy; the picker adds 52 pt of
+    // icon, chevron, gaps and padding.
+    let shown_name = match (screen, mic) {
+        (true, _) if s.display_missing() => "Disconnected display".to_owned(),
+        (true, _) => s.display().map_or(String::new(), |d| short_display(&d.name)),
+        (_, true) => mic_name(s),
+        _ => String::new(),
+    };
+    let measure = (screen || mic).then(|| text(shown_name).key("display-measure").font(l.k.ty.ui).nowrap().absolute(0.0, 0.0).opacity(0.0).inert().a11y_hidden());
     let body = match (fill, s.mode, screen) {
-        (true, Mode::EntireMac, _) => {
+        (true, Mode::EntireMac | Mode::Mic, _) => {
             let inner = match (large, screen) {
                 (true, true) if s.area => area_large(s, l),
                 (true, true) => screen_large(s, l),
+                (true, false) if mic => mic_large(s, l),
                 (true, false) => mac_large(s, l),
                 (false, true) => screen_body(s, l, compact),
                 (false, false) => audio_body(s, l),
@@ -931,7 +979,7 @@ fn fills(s: &State) -> bool {
         return false;
     }
     match (s.mode, s.prefs.kind) {
-        (Mode::EntireMac, _) => true,
+        (Mode::EntireMac | Mode::Mic, _) => true,
         (Mode::Apps, Kind::Audio) => !s.apps.is_empty(),
         (Mode::Apps, Kind::Screen) => (s.screen_allowed == Some(true) || s.demo) && !s.windows.is_empty(),
     }
@@ -1230,6 +1278,48 @@ fn mac_large(s: &State, l: &Look) -> El {
             .children(pills.into_iter().map(|p| p.a11y_hidden()))
     };
     large(l, "entire-mac", tile, "Everything your Mac plays".into(), &body, Some(under))
+}
+
+/// The microphone's name as its picker shows it.
+fn mic_name(s: &State) -> String {
+    match s.mic() {
+        _ if s.mic_missing() => "Disconnected microphone".to_owned(),
+        Some(input) => input.name.clone(),
+        None => "No microphone".to_owned(),
+    }
+}
+
+/// What Microphone records, or why it can't: a title and its sentences, for either form.
+fn mic_words(s: &State) -> (String, Vec<&'static str>) {
+    match s.mic() {
+        _ if s.mic_missing() => ("The microphone you chose isn’t connected".into(), vec!["Reconnect it, or choose another microphone."]),
+        None => ("No microphone".into(), vec!["Connect a microphone, a headset or an audio interface to record it."]),
+        Some(input) => {
+            let mut body = vec!["Only what it hears, none of the sound your Mac plays."];
+            if input.channels > 2 {
+                body.push("Its first two inputs, as left and right.");
+            }
+            (input.name.clone(), body)
+        }
+    }
+}
+
+/// Microphone at rest: which one, what it records, and whether it follows the Mac's input.
+/// Nothing is opened to draw it, so macOS's microphone indicator stays off.
+fn mic_large(s: &State, l: &Look) -> El {
+    let k = &l.k;
+    let gone = s.mic().is_none() || s.mic_missing();
+    let tile = row()
+        .size(56.0, 56.0)
+        .radius(14.0)
+        .center()
+        .fill(k.c.layer_03)
+        .a11y_hidden()
+        .child(icon(if gone { &WARNING } else { &MIC }, 28.0).color(if gone { k.c.warning.icon } else { k.c.icon_muted }));
+    let (title, body) = mic_words(s);
+    let under = (!gone && s.prefs.mic.is_none())
+        .then(|| text("The input chosen in System Settings › Sound").key("mic-follows").font(k.ty.small).color(k.c.text_muted));
+    large(l, "microphone", tile, title, &body, under)
 }
 
 /// Entire Screen at rest: the displays as they're arranged, the chosen one marked, each with the
@@ -1774,7 +1864,7 @@ fn recording_from(s: &State, l: &Look) -> El {
             .radius(8.0)
             .center()
             .fill(k.c.layer_03)
-            .child(icon(&DISPLAY, 17.0).color(k.c.icon_muted)),
+            .child(icon(if draft.is_some_and(|d| d.mic) { &MIC } else { &DISPLAY }, 17.0).color(k.c.icon_muted)),
     };
     // Picked apps on a display: which one, and who the take leaves out.
     let scope = draft.and(s.take_scope.as_ref()).map(|(display, out)| match out.as_slice() {
@@ -2033,6 +2123,79 @@ fn display_picker(s: &State, l: &Look) -> El {
     trigger
 }
 
+/// The microphone a Microphone take records: a picker when there are several. "Same as System"
+/// follows the input chosen in System Settings › Sound; a named one stays put, and is missed if
+/// it disconnects, as a display is.
+fn mic_picker(s: &State, l: &Look) -> El {
+    let k = &l.k;
+    let missing = s.mic_missing();
+    let name = mic_name(s);
+    if s.inputs.is_empty() {
+        return text(name).key("mic-name").font(k.ty.small).color(k.c.text_muted);
+    }
+    // One microphone shows as a plain label, unless the one picked has gone: then the menu offers it.
+    if s.inputs.len() < 2 && !missing {
+        return row()
+            .key("mic-name")
+            .gap(6.0)
+            .center_y()
+            .min_w(0.0)
+            .shrink()
+            .child(icon(&MIC, 14.0).color(k.c.icon_muted).a11y_hidden())
+            .child(text(name.clone()).font(k.ty.ui).color(k.c.text_muted).truncate().a11y_hidden())
+            .role("group")
+            .label(format!("Microphone: {name}"));
+    }
+    let follow = s.prefs.mic.is_none();
+    let system = s.inputs.iter().find(|i| i.default).map_or("Same as System".to_owned(), |d| format!("Same as System — {}", d.name));
+    let menu = PopupMenu::new()
+        .item(PopupItem::new("system", system).symbol("gearshape").checked(follow))
+        .separator()
+        .items(s.inputs.iter().map(|i| {
+            PopupItem::new(i.uid.clone(), i.name.clone()).symbol("mic").checked(!follow && s.prefs.mic.as_deref() == Some(i.uid.as_str()))
+        }));
+    let why = if missing {
+        "The microphone you chose isn’t connected. Choose another".to_owned()
+    } else if follow {
+        "The input chosen in System Settings › Sound".to_owned()
+    } else {
+        "Chosen here, whatever System Settings › Sound has".to_owned()
+    };
+    let mut trigger = row()
+        .key("mic")
+        .h(28.0)
+        .pl(8.0)
+        .pr(6.0)
+        .gap(6.0)
+        .center_y()
+        .min_w(0.0)
+        .shrink()
+        .radius(k.radius.md)
+        .role("button")
+        .label(format!("Microphone: {name}"))
+        .has_popup(rune::HasPopup::Menu)
+        .help(why.clone())
+        .description(why)
+        .child(icon(if missing { &WARNING } else { &MIC }, 14.0).color(if missing { k.c.warning.icon } else { k.c.icon_muted }))
+        .child(text(name).font(k.ty.ui).color(if missing { k.c.warning.fg } else { k.c.text_base }).truncate().min_w(0.0).a11y_hidden())
+        .child(icon(k.glyph.chevron_down, 12.0).color(k.c.icon_faint));
+    if s.busy() {
+        trigger = trigger.opacity(0.5).aria_disabled(true);
+    } else {
+        trigger = trigger.hover_fill(k.c.hover).press_fill(k.c.pressed).focusable(true).keyboard_focus_only().press_on_return().on_press_tx(
+            move |s: &mut State, tx| {
+                s.quality_open = false;
+                tx.popup_menu(menu.clone(), "mic", |s: &mut State, picked, _| match picked {
+                    Some("system") => s.prefs.mic = None,
+                    Some(uid) => s.prefs.mic = Some(uid.to_owned()),
+                    None => {}
+                });
+            },
+        );
+    }
+    trigger
+}
+
 /// "Display 2 · 2560×1440" reads as just "Display 2" where the size shows beside it.
 fn short_display(name: &str) -> String {
     name.split(" · ").next().unwrap_or(name).to_owned()
@@ -2055,6 +2218,11 @@ pub const CHIP_H: f32 = 48.0;
 fn audio_body(s: &State, l: &Look) -> El {
     let k = &l.k;
     match s.mode {
+        Mode::Mic => {
+            let gone = s.mic().is_none() || s.mic_missing();
+            let (title, body) = mic_words(s);
+            everything(l, "microphone", if gone { &WARNING } else { &MIC }, title, body.join(" "))
+        }
         Mode::EntireMac => everything(
             l,
             "entire-mac",
@@ -2268,7 +2436,7 @@ pub fn reveal_chip(s: &State, tx: &mut rune::Tx, key: &str) {
 
 /// Whether the display picker has a row of its own under the Entire/Apps switch.
 fn picker_own_row(s: &State) -> bool {
-    s.prefs.kind == Kind::Screen && s.scope.display_name.get() + 52.0 > s.scope.beside_mode.get()
+    (s.prefs.kind == Kind::Screen || s.mode == Mode::Mic) && s.scope.display_name.get() + 52.0 > s.scope.beside_mode.get()
 }
 
 /// The columns `count` chips take in a `width`-wide grid (3 before it's measured), and its height whole.
@@ -2311,7 +2479,8 @@ fn screen_body(s: &State, l: &Look, compact: bool) -> El {
     let k = &l.k;
     let sound = s.prefs.video.audio;
     match s.mode {
-        Mode::EntireMac => {
+        // Screen has no Microphone source (`State::set_kind`).
+        Mode::EntireMac | Mode::Mic => {
             let name = s.display().map_or("the screen".to_owned(), |d| {
                 if s.displays.len() > 1 { short_display(&d.name) } else { "the screen".to_owned() }
             });
@@ -2532,6 +2701,7 @@ pub fn live_note(session: &crate::state::Session) -> Option<(String, String, boo
         Signal::Soundless(true) => warn("No sound has been saved yet. If it stays silent, stop and record again at a lower frame rate or quality.", "No sound yet. If it stays silent, retry at a lower frame rate."),
         Signal::Soundless(false) => warn("No sound has reached the recording yet. Is something playing?", "No sound yet. Is something playing?"),
         _ if mute => Some(("Picture only: sound is off".to_owned(), "Picture only: sound is off".to_owned(), false)),
+        Signal::Silent if session.draft.mic => warn("Silence so far. Is the microphone muted?", "Silence so far. Is it muted?"),
         Signal::Silent => warn("Silence so far. Is something playing?", "Silence so far. Is something playing?"),
         Signal::Lost => warn("No sound for a few seconds", "No sound for a few seconds"),
         Signal::Heard => None,

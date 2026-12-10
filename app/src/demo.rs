@@ -5,7 +5,7 @@ use crate::library::{Recording, Video, WAVE_POINTS};
 use crate::prefs::Kind;
 use crate::state::{Mode, Rec, Screen, Session, State};
 use medio_screen::{Codec, Display, WindowFrame, WindowedApp};
-use medio_tap::{AppSource, AudioSettings, Depth, Format, PEAKS_PER_SECOND, Permission};
+use medio_tap::{AppSource, AudioSettings, Depth, Format, InputDevice, PEAKS_PER_SECOND, Permission};
 use std::path::PathBuf;
 
 fn hash(mut x: u32) -> u32 {
@@ -122,6 +122,7 @@ pub fn library(now: i64) -> Vec<Recording> {
             title,
             path: dir.join(file),
             source: source.into(),
+            mic: false,
             apps: app.map(PathBuf::from).into_iter().collect(),
             created: now - ago,
             seconds,
@@ -183,9 +184,22 @@ pub fn windows() -> Vec<WindowedApp> {
     ]
 }
 
-/// The default scripted world: a few apps playing, two displays and a filled library.
+/// The Mac's microphone (its input in Sound settings), a USB one and a two-input interface.
+pub fn inputs() -> Vec<InputDevice> {
+    let input = |uid: &str, name: &str, channels: u32, default: bool| InputDevice { uid: uid.into(), name: name.into(), channels, default };
+    vec![
+        input("BuiltInMicrophoneDevice", "MacBook Pro Microphone", 1, true),
+        input("demo-usb-mic", "Shure MV7+", 1, false),
+        input("demo-interface", "Scarlett 2i2 USB", 2, false),
+    ]
+}
+
+/// The default scripted world: a few apps playing, two displays, three microphones and a filled
+/// library.
 pub fn fill(s: &mut State) {
     s.apps = apps();
+    s.inputs = inputs();
+    s.mic_permission = Permission::Granted;
     s.library = library(s.now);
     // The index on disk lists them all, where they are.
     s.on_disk = Some(crate::library::listing(&s.library));
@@ -212,6 +226,7 @@ fn audio_draft(s: &State) -> Recording {
         title: "Discord, Nov 27 at 19:26".into(),
         path: crate::library::recordings_dir().join("live.m4a"),
         source: "Discord".into(),
+        mic: false,
         apps: vec![PathBuf::from("/Applications/Discord.app")],
         created: s.now,
         seconds: 0.0,
@@ -287,6 +302,43 @@ pub fn scene_detail_narrow(s: &mut State) {
 pub fn scene_record_narrow(s: &mut State) {
     scene_apps(s);
     s.sidebar.set_width(360.0);
+}
+
+/// Audio › Microphone at rest, following the Mac's input.
+pub fn scene_mic(s: &mut State) {
+    s.mode = Mode::Mic;
+}
+
+/// Microphone in a narrow window: the picker takes a row of its own under the switch.
+pub fn scene_mic_narrow(s: &mut State) {
+    scene_mic(s);
+    s.prefs.mic = Some("demo-interface".into());
+    s.sidebar.set_width(360.0);
+}
+
+/// Microphone with the one chosen unplugged: never a quiet switch to another.
+pub fn scene_mic_missing(s: &mut State) {
+    scene_mic(s);
+    s.prefs.mic = Some("demo-gone".into());
+}
+
+/// Microphone that macOS was told not to allow.
+pub fn scene_mic_permission(s: &mut State) {
+    scene_mic(s);
+    s.mic_permission = Permission::Denied;
+}
+
+/// A take of the Mac's microphone running.
+pub fn scene_mic_recording(s: &mut State) {
+    scene_mic(s);
+    let draft = Recording {
+        title: "MacBook Pro Microphone, Nov 27 at 19:26".into(),
+        source: "MacBook Pro Microphone".into(),
+        mic: true,
+        apps: Vec::new(),
+        ..audio_draft(s)
+    };
+    live(s, draft, 42.0);
 }
 
 pub fn scene_detail(s: &mut State) {
@@ -1069,6 +1121,7 @@ pub fn scene_screen_recording(s: &mut State) {
         title: "Screen Recording, Nov 27 at 19:26".into(),
         path: crate::library::movies_dir().join("live.mp4"),
         source: "Built-in Retina Display".into(),
+        mic: false,
         apps: Vec::new(),
         created: s.now,
         seconds: 0.0,

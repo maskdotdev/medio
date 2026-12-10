@@ -6,7 +6,7 @@
 use crate::library::{self, Recording};
 use crate::prefs::{self, Kind, Prefs};
 use medio_screen::{Display, VideoSettings, WindowedApp};
-use medio_tap::{AppSource, AudioSettings, Permission};
+use medio_tap::{AppSource, AudioSettings, InputDevice, Permission};
 use rune::{TrayEvent, Waker};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -168,6 +168,11 @@ pub struct Kept {
 pub enum Msg {
     Apps(Vec<AppSource>),
     Permission(Permission),
+    /// The Mac's input devices, and whether Medio may hear them.
+    Inputs(Vec<InputDevice>),
+    MicPermission(Permission),
+    /// macOS's answer to Record asking for the microphone: a yes starts the take it was asked for.
+    MicAnswered(bool),
     /// Whether screen recording is allowed, and the displays there are.
     Screen(bool, Vec<Display>),
     Windows(Vec<WindowedApp>),
@@ -517,13 +522,14 @@ impl Engine {
         }
     }
 
-    /// Every 1.5 s (5 s while quiet): lists apps and displays, checks both permissions and,
-    /// while asked, the windows on screen. Posts only changes.
+    /// Every 1.5 s (5 s while quiet): lists apps, microphones and displays, checks the three
+    /// permissions and, while asked, the windows on screen. Posts only changes.
     pub fn watch_apps(&self) {
         let post = self.post();
         let (want_windows, quiet) = (self.want_windows.clone(), self.quiet.clone());
         spawn("medio-apps", move || {
             let (mut apps, mut permission, mut screen, mut windows) = (None, None, None, None);
+            let (mut inputs, mut mic) = (None, None);
             loop {
                 if let Ok(now) = medio_tap::list_apps()
                     && apps.as_ref() != Some(&now) {
@@ -534,6 +540,16 @@ impl Engine {
                 if permission != Some(now) {
                     permission = Some(now);
                     post.send(Msg::Permission(now));
+                }
+                if let Ok(now) = medio_tap::list_inputs()
+                    && inputs.as_ref() != Some(&now) {
+                        inputs = Some(now.clone());
+                        post.send(Msg::Inputs(now));
+                    }
+                let now = medio_tap::mic_permission();
+                if mic != Some(now) {
+                    mic = Some(now);
+                    post.send(Msg::MicPermission(now));
                 }
                 let allowed = medio_screen::permission();
                 let now = (allowed, medio_screen::displays());
@@ -1351,10 +1367,13 @@ pub fn tap_failure(e: &medio_tap::Error, stage: Stage) -> Failure {
     let a = e.action;
     let file = a.contains("file") || a.contains("writer") || a.contains("Writing");
     let words = match stage {
+        Stage::Start if a == "Finding the microphone" => "That microphone isn’t connected now. Connect it, or choose another, then record.",
+        Stage::Start if a.contains("microphone") => "Medio can’t record from that microphone. Choose another, then record.",
         Stage::Start if a.contains("encoder") => "This Mac couldn’t set up a file in that format. Try another format or quality.",
         Stage::Start if file => "Medio couldn’t create the recording file. Try again, or choose another folder in Settings.",
         Stage::Start => "macOS wouldn’t let Medio listen. Try again, or quit and reopen the apps you’re recording.",
         Stage::Live if file => "The sound couldn’t be written to the file",
+        Stage::Live if a.contains("microphone") => "The microphone was disconnected",
         Stage::Live => "macOS stopped sending the sound",
         Stage::Finish => "The file couldn’t be finished. Check that the disk has room, then record again.",
     };

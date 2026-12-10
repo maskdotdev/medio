@@ -7,7 +7,12 @@
 //! cargo run -p medio-tap --example tap -- record 5 /tmp/app.wav com.apple.Music
 //! cargo run -p medio-tap --example tap -- record 5 /tmp/hi.wav --depth 32 --rate 96000 --mono
 //! cargo run -p medio-tap --example tap -- record 5 /tmp/lo.m4a --kbps 128
+//! cargo run -p medio-tap --example tap -- inputs
+//! cargo run -p medio-tap --example tap -- record 5 /tmp/mic.m4a --mic           # the Mac's input
+//! cargo run -p medio-tap --example tap -- record 5 /tmp/mic.wav --mic BuiltInMicrophoneDevice
 //! ```
+//!
+//! Run from a terminal, the microphone is asked for in the terminal's name.
 //!
 //! A `.caf`-less `.m4a` path records AAC unless `--lossless` is given.
 
@@ -24,7 +29,15 @@ fn main() {
                 println!("{state} {:<28} {:<40} pids {:?}", app.name, app.key, app.pids);
             }
         }
-        Some("permission") => println!("{:?}", medio_tap::permission()),
+        Some("inputs") => {
+            for input in medio_tap::list_inputs().expect("list inputs") {
+                let state = if input.default { "*" } else { " " };
+                println!("{state} {:<36} {:<48} {} ch", input.name, input.uid, input.channels);
+            }
+        }
+        Some("permission") => {
+            println!("system audio {:?}, microphone {:?}", medio_tap::permission(), medio_tap::mic_permission())
+        }
         Some("record") => {
             let seconds: f64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(5.0);
             let path = std::path::PathBuf::from(args.get(2).cloned().unwrap_or("/tmp/medio-tap.m4a".into()));
@@ -38,12 +51,14 @@ fn main() {
                 ..AudioSettings::default()
             };
             let mut keys = Vec::new();
-            let mut rest = args.iter().skip(3);
+            let mut mic = None;
+            let mut rest = args.iter().skip(3).peekable();
             while let Some(arg) = rest.next() {
                 let mut value = || rest.next().and_then(|v| v.parse::<u32>().ok()).expect("a number");
                 match arg.as_str() {
                     "--lossless" => audio.format = Format::Alac,
                     "--mono" => audio.channels = Channels::Mono,
+                    "--mic" => mic = Some(rest.next_if(|v| !v.starts_with("--")).cloned()),
                     "--kbps" => audio.kbps = value(),
                     "--rate" => audio.rate = Some(value()),
                     "--depth" => {
@@ -56,8 +71,15 @@ fn main() {
                     key => keys.push(key.to_owned()),
                 }
             }
-            let target = if keys.is_empty() { Target::EntireMac } else { Target::Apps(keys) };
-            println!("permission: {:?}", medio_tap::permission());
+            let target = match mic {
+                Some(uid) => Target::Microphone(uid),
+                None if keys.is_empty() => Target::EntireMac,
+                None => Target::Apps(keys),
+            };
+            match target {
+                Target::Microphone(_) => println!("permission: {:?}", medio_tap::mic_permission()),
+                _ => println!("permission: {:?}", medio_tap::permission()),
+            }
             let capture = Capture::start(CaptureOptions { target, path, audio }).expect("start");
             println!("recording at {} Hz into {}", capture.sample_rate(), audio.summary(capture.sample_rate()));
             let started = Instant::now();
@@ -80,7 +102,7 @@ fn main() {
                 finished.dropped_frames
             );
         }
-        _ => eprintln!("usage: tap list | permission | record <seconds> <path> [--lossless] [--kbps N] [--depth 16|24|32] [--rate HZ] [--mono] [app-key...]"),
+        _ => eprintln!("usage: tap list | inputs | permission | record <seconds> <path> [--lossless] [--kbps N] [--depth 16|24|32] [--rate HZ] [--mono] [--mic [uid] | app-key...]"),
     }
 }
 

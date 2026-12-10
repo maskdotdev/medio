@@ -5,7 +5,7 @@ use crate::format;
 use crate::library::{self, Recording};
 use crate::prefs::{Kind, Prefs};
 use medio_screen::{Area, Display, WindowedApp};
-use medio_tap::{AppSource, PEAKS_PER_SECOND, Permission};
+use medio_tap::{AppSource, InputDevice, PEAKS_PER_SECOND, Permission};
 use rune::{Image, ImageCache, Live, LiveText, Pixels, Player, Thumbnails, Tray, TrayEvent, Tx, Waker};
 use std::sync::atomic::Ordering;
 use rune::TextEdit;
@@ -19,11 +19,12 @@ use std::path::{Path, PathBuf};
 /// Desktop, Documents, Downloads, iCloud Drive and removable or network disks.
 pub const FILES_SETTINGS_URL: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders";
 
-/// How to let Medio record the Mac's sound, and its screen: one sentence each, the same in Record's
-/// banner, the reason Record can't start, and the toast. Each starts with the way, as the Files &
+/// How to let Medio record the Mac's sound, its screen, and the microphone: one sentence each, the
+/// same in Record's banner, the reason Record can't start, and the toast. Each starts with the way, as the Files &
 /// Folders ones do, and where it wraps, a line never ends on "&" or starts with "›".
 pub const HEAR_WAY: &str = "In Privacy\u{a0}&\u{a0}Security\u{a0}› Screen\u{a0}&\u{a0}System Audio Recording, turn on Medio, then record again.";
 pub const SEE_WAY: &str = "In Privacy\u{a0}&\u{a0}Security\u{a0}› Screen\u{a0}&\u{a0}System Audio Recording, turn on Medio. macOS may ask to reopen Medio.";
+pub const MIC_WAY: &str = "In Privacy\u{a0}&\u{a0}Security\u{a0}› Microphone, turn on Medio, then record again.";
 
 /// Bars in the live scope, newest on the right. 3 pt apart they cover 1038 pt, the widest
 /// (screen) column less its inset.
@@ -147,12 +148,17 @@ pub enum Block {
     NoApp,
     /// Screen apps picked, but none has a window on the chosen display.
     Away,
+    /// Audio › Microphone with no microphone connected, or not the one chosen.
+    NoMic,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     EntireMac,
     Apps,
+    /// Audio only: what a microphone hears. Screen has no such source; its switch keeps the
+    /// choice for when Audio comes back (`State::set_kind`).
+    Mic,
 }
 
 /// A capture that is running, or a scripted one for demos and snapshots.
@@ -916,6 +922,14 @@ pub struct State {
     /// The display picker.
     pub display_open: bool,
     pub permission: Permission,
+    /// Whether macOS lets Medio hear the microphone.
+    pub mic_permission: Permission,
+    /// The Mac's input devices, as the last look found them.
+    pub inputs: Vec<InputDevice>,
+    /// Audio's source was Microphone as the type switched to Screen.
+    audio_mic: bool,
+    /// Record asked macOS for the microphone, and the answer hasn't come.
+    mic_asking: bool,
     /// Whether macOS lets Medio record the screen; `None` until checked.
     pub screen_allowed: Option<bool>,
     /// The system prompt has been shown once this launch.
@@ -1239,6 +1253,10 @@ pub fn init() -> State {
         quality_open: false,
         display_open: false,
         permission: Permission::Unknown,
+        mic_permission: Permission::Unknown,
+        inputs: Vec::new(),
+        audio_mic: false,
+        mic_asking: false,
         screen_allowed: None,
         screen_asked: false,
         displays: Vec::new(),
@@ -1653,6 +1671,14 @@ impl State {
             return;
         }
         self.prefs.kind = kind;
+        // Screen has no Microphone: it records the whole screen, and Audio gets it back.
+        match kind {
+            Kind::Screen if self.mode == Mode::Mic => {
+                (self.mode, self.area, self.audio_mic) = (Mode::EntireMac, false, true);
+            }
+            Kind::Audio if std::mem::take(&mut self.audio_mic) && self.mode == Mode::EntireMac && !self.area => self.mode = Mode::Mic,
+            _ => self.audio_mic = false,
+        }
         self.last_take = None;
         self.area_edit = None;
         self.close_popups();
@@ -1660,7 +1686,7 @@ impl State {
     }
 
     pub fn set_mode(&mut self, mode: Mode) {
-        if self.busy() || self.mode == mode {
+        if self.busy() || self.mode == mode || (mode == Mode::Mic && self.prefs.kind == Kind::Screen) {
             return;
         }
         self.mode = mode;
@@ -1706,9 +1732,35 @@ impl State {
     /// Why a take can't start now, if it can't. Permission macOS hasn't asked about yet
     /// doesn't block: pressing Record asks.
     pub fn blocker(&self) -> Option<Blocker> {
+        let mic = self.mode == Mode::Mic;
         match self.prefs.kind {
+            Kind::Audio if mic && self.mic_permission == Permission::Denied => {
+                return Some(Blocker {
+                    kind: Block::Permission,
+                    title: "Not allowed yet".into(),
+                    detail: MIC_WAY.into(),
+                    hint: "Allow Medio in System Settings first".into(),
+                });
+            }
+            Kind::Audio if mic && self.inputs.is_empty() && !self.demo => {
+                return Some(Blocker {
+                    kind: Block::NoMic,
+                    title: "No microphone".into(),
+                    detail: "Connect a microphone, a headset or an audio interface to record it.".into(),
+                    hint: "Connect a microphone to record".into(),
+                });
+            }
+            // A microphone picked by name that's gone: never a quiet switch to another one.
+            Kind::Audio if mic && self.mic_missing() => {
+                return Some(Blocker {
+                    kind: Block::NoMic,
+                    title: "No microphone".into(),
+                    detail: "The microphone you chose isn’t connected. Reconnect it, or choose another microphone.".into(),
+                    hint: "Choose a microphone above".into(),
+                });
+            }
             // The banner carries the step; the button's caption doesn't ask for a press it can't take.
-            Kind::Audio if self.permission == Permission::Denied => {
+            Kind::Audio if !mic && self.permission == Permission::Denied => {
                 return Some(Blocker {
                     kind: Block::Permission,
                     title: "Not allowed yet".into(),
@@ -1776,6 +1828,19 @@ impl State {
             });
         }
         None
+    }
+
+    /// The microphone picked from the menu is no longer connected.
+    pub fn mic_missing(&self) -> bool {
+        self.prefs.mic.as_ref().is_some_and(|uid| !self.inputs.is_empty() && !self.inputs.iter().any(|i| &i.uid == uid))
+    }
+
+    /// The microphone Audio › Microphone records: the one picked, else the Mac's input.
+    pub fn mic(&self) -> Option<&InputDevice> {
+        match &self.prefs.mic {
+            Some(uid) => self.inputs.iter().find(|i| &i.uid == uid),
+            None => self.inputs.iter().find(|i| i.default).or_else(|| self.inputs.first()),
+        }
     }
 
     /// The display picked from the menu is no longer connected.
@@ -2023,6 +2088,10 @@ impl State {
                 },
                 Vec::new(),
             )),
+            Mode::Mic => match self.mic() {
+                Some(input) => Ok((input.name.clone(), Vec::new())),
+                None => Err("Connect a microphone to record it.".into()),
+            },
             Mode::Apps => {
                 let mut picked = self.picked_apps();
                 // Every pick elsewhere in the last look, or closed since: the take is named for
@@ -2093,6 +2162,7 @@ impl State {
             // on what fixes it, and says why there.
             self.fix_blocker(tx);
             let title = match (b.kind, self.prefs.kind) {
+                (Block::Permission, Kind::Audio) if self.mode == Mode::Mic => "Medio can’t hear your microphone",
                 (Block::Permission, Kind::Audio) => "Medio can’t hear your Mac",
                 (Block::Permission, Kind::Screen) => "Medio can’t see your screen",
                 _ => &b.title,
@@ -2104,6 +2174,18 @@ impl State {
             Err(e) => return self.notify("Nothing to record", &e, None, true),
         };
         match self.prefs.kind {
+            // Asked first, so the take starts with the answer rather than silence while the
+            // prompt is up. A yes starts it (`Msg::MicAnswered`); a no says the way.
+            Kind::Audio if self.mode == Mode::Mic && self.mic_permission == Permission::Undetermined && !self.demo => {
+                if self.mic_asking {
+                    return;
+                }
+                let post = self.engine.post();
+                if medio_tap::request_mic_permission(move |granted| post.send(Msg::MicAnswered(granted))) {
+                    self.mic_asking = true;
+                    return;
+                }
+            }
             Kind::Screen if !self.demo && self.screen_allowed != Some(true) => {
                 if !self.screen_asked {
                     self.screen_asked = true;
@@ -2153,6 +2235,7 @@ impl State {
             title: format!("{source}, {}", format::title_stamp(created, created)),
             path: path.clone(),
             source,
+            mic: self.prefs.kind == Kind::Audio && self.mode == Mode::Mic,
             apps,
             created,
             seconds: 0.0,
@@ -2189,7 +2272,8 @@ impl State {
         match (self.prefs.kind, display) {
             (Kind::Screen, Some(d)) => {
                 let target = match self.mode {
-                    Mode::EntireMac => medio_screen::Target::Display(d.id),
+                    // Screen has no Microphone source (`set_kind`).
+                    Mode::EntireMac | Mode::Mic => medio_screen::Target::Display(d.id),
                     Mode::Apps => {
                         // Every picked app, whatever the last look had: the capture's fresh look
                         // decides which are on the display, so one that just arrived is in. Their
@@ -2209,6 +2293,8 @@ impl State {
                 let target = match self.mode {
                     Mode::EntireMac => medio_tap::Target::EntireMac,
                     Mode::Apps => medio_tap::Target::Apps(self.picked_apps().into_iter().map(|p| p.0).collect()),
+                    // The one picked, or the Mac's input as the take starts.
+                    Mode::Mic => medio_tap::Target::Microphone(self.prefs.mic.clone()),
                 };
                 self.engine.start_audio(target, draft.clone(), self.prefs.audio);
             }
@@ -4294,6 +4380,7 @@ impl State {
             "kind" => self.screen == Screen::Record,
             "mode" | "quality-button" => self.screen == Screen::Record && !self.busy(),
             "display" => self.screen == Screen::Record && !self.busy() && self.prefs.kind == Kind::Screen && (self.displays.len() > 1 || self.display_missing()),
+            "mic" => self.screen == Screen::Record && !self.busy() && self.prefs.kind == Kind::Audio && self.mode == Mode::Mic && (self.inputs.len() > 1 || self.mic_missing()),
             k if k.starts_with("app-") => {
                 let app = &k["app-".len()..];
                 let listed = match self.prefs.kind {
@@ -5721,6 +5808,24 @@ impl State {
                 self.apps = apps;
             }
             Msg::Permission(p) => self.permission = p,
+            Msg::Inputs(inputs) => self.inputs = inputs,
+            Msg::MicPermission(p) => self.mic_permission = p,
+            Msg::MicAnswered(granted) => {
+                self.mic_asking = false;
+                self.mic_permission = medio_tap::mic_permission();
+                let still = matches!(self.rec, Rec::Idle) && !self.quitting && self.prefs.kind == Kind::Audio && self.mode == Mode::Mic;
+                if granted && still {
+                    // Some systems answer before the stored answer reads yes.
+                    if self.mic_permission == Permission::Undetermined {
+                        self.mic_permission = Permission::Granted;
+                    }
+                    self.start_recording(tx);
+                } else if still {
+                    self.mic_permission = Permission::Denied;
+                    self.fix_blocker(tx);
+                    self.notify("Medio can’t hear your microphone", MIC_WAY, None, true);
+                }
+            }
             Msg::Screen(allowed, displays) => {
                 self.screen_allowed = Some(allowed);
                 // Without the grant, a picture kept from before it would never change again.
@@ -6209,6 +6314,8 @@ impl State {
             (Block::Away, Some((_, name))) => format!("Switch to {name}"),
             (Block::NoDisplay | Block::Away, _) => "Choose a Display…".to_owned(),
             (Block::NoApp, _) => "Choose Apps…".to_owned(),
+            (Block::NoMic, _) if self.inputs.is_empty() => "Choose a Source…".to_owned(),
+            (Block::NoMic, _) => "Choose a Microphone…".to_owned(),
             (Block::Permission, _) => "Allow Recording…".to_owned(),
         })
     }
@@ -6293,6 +6400,9 @@ impl State {
             Block::NoDisplay if self.displays.is_empty() => "kind".to_owned(),
             Block::NoDisplay | Block::Away => "display".to_owned(),
             Block::NoApp => self.first_choice(),
+            // With none connected there's nothing to pick: the switch to Entire Mac is the way on.
+            Block::NoMic if self.inputs.is_empty() => "mode".to_owned(),
+            Block::NoMic => "mic".to_owned(),
         };
         tx.focus_when_shown(key, true);
     }

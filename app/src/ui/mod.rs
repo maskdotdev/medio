@@ -219,7 +219,7 @@ pub fn app_icon(s: &State, l: &Look, path: Option<&std::path::Path>, name: &str,
     }
 }
 
-/// The tile for a recording: its app's icon, or a neutral screen, Mac or movie glyph.
+/// The tile for a recording: its app's icon, or a neutral screen, Mac, microphone or movie glyph.
 pub fn source_tile(s: &State, l: &Look, r: &crate::library::Recording, size: f32) -> El {
     match r.apps.first() {
         Some(p) => app_icon(s, l, Some(p), &r.source, size),
@@ -228,7 +228,7 @@ pub fn source_tile(s: &State, l: &Look, r: &crate::library::Recording, size: f32
             .radius(size * 0.24)
             .center()
             .fill(l.k.c.layer_03)
-            .child(rune::icon(if r.is_video() { &MOVIE } else { &DISPLAY }, size * 0.55).color(l.k.c.icon_muted)),
+            .child(rune::icon(if r.is_video() { &MOVIE } else if r.mic { &MIC } else { &DISPLAY }, size * 0.55).color(l.k.c.icon_muted)),
     }
 }
 

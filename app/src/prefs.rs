@@ -25,6 +25,10 @@ pub struct Prefs {
     pub video: VideoSettings,
     /// The display screen recordings show; the main display when it's gone.
     pub display: Option<u32>,
+    /// The microphone Audio › Microphone records, by its Core Audio id; None follows the Mac's
+    /// input in System Settings › Sound.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mic: Option<String>,
     /// The part of each display Screen › Area records, by display, once it's been changed.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub areas: BTreeMap<u32, Area>,
@@ -67,6 +71,7 @@ impl Default for Prefs {
             audio: AudioSettings::default(),
             video: VideoSettings::default(),
             display: None,
+            mic: None,
             areas: BTreeMap::new(),
             audio_folder: None,
             screen_folder: None,
@@ -133,7 +138,7 @@ mod tests {
 
     #[test]
     fn prefs_round_trip_and_tolerate_missing_fields() {
-        let mut p = Prefs { kind: Kind::Screen, display: Some(7), ..Prefs::default() };
+        let mut p = Prefs { kind: Kind::Screen, display: Some(7), mic: Some("BuiltInMicrophoneDevice".into()), ..Prefs::default() };
         p.audio.kbps = 320;
         p.video.fps = 30;
         p.areas.insert(7, Area { x: 100, y: 200, w: 5_000, h: 4_000 });
@@ -143,6 +148,7 @@ mod tests {
         assert_eq!(old.audio, AudioSettings::default());
         assert_eq!(old.shortcut, default_shortcut());
         assert_eq!(old.audio_folder, None);
+        assert_eq!(old.mic, None);
         assert!(old.areas.is_empty());
     }
 }

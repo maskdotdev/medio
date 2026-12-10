@@ -56,6 +56,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
   <key>NSAudioCaptureUsageDescription</key>
   <string>Medio records the sound your Mac plays, from every app or only the ones you pick.</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Medio records your microphone when you choose it as the source, only while the timer runs.</string>
 </dict>
 </plist>
 PLIST

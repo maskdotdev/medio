@@ -1,4 +1,4 @@
-//! Core Audio process taps, the capture device around them, and the file writer.
+//! Core Audio process taps, the capture device around them, input devices, and the file writer.
 
 use std::collections::HashMap;
 use std::ffi::{CStr, OsString, c_void};
@@ -31,9 +31,12 @@ use objc2_core_audio::{
     kAudioAggregateDeviceIsPrivateKey, kAudioAggregateDeviceIsStackedKey,
     kAudioAggregateDeviceNameKey, kAudioAggregateDeviceSubDeviceListKey,
     kAudioAggregateDeviceTapAutoStartKey, kAudioAggregateDeviceTapListKey,
-    kAudioAggregateDeviceUIDKey, kAudioHardwarePropertyProcessObjectList,
-    kAudioObjectPropertyElementMain, kAudioObjectPropertyScopeGlobal, kAudioObjectSystemObject,
-    kAudioProcessPropertyIsRunningOutput, kAudioProcessPropertyPID,
+    kAudioAggregateDeviceUIDKey, kAudioDevicePropertyDeviceIsAlive, kAudioDevicePropertyDeviceUID,
+    kAudioDevicePropertyIsHidden, kAudioDevicePropertyNominalSampleRate, kAudioDevicePropertyStreams,
+    kAudioHardwareBadDeviceError, kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDevices,
+    kAudioHardwarePropertyProcessObjectList, kAudioObjectPropertyElementMain, kAudioObjectPropertyName,
+    kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeInput, kAudioObjectSystemObject,
+    kAudioProcessPropertyIsRunningOutput, kAudioProcessPropertyPID, kAudioStreamPropertyVirtualFormat,
     kAudioSubTapDriftCompensationKey, kAudioSubTapUIDKey, kAudioTapPropertyDescription,
     kAudioTapPropertyFormat, kAudioTapPropertyUID,
 };
@@ -48,7 +51,7 @@ use objc2_core_foundation::{CFDictionary, CFRetained, CFString, CFURL};
 use objc2_foundation::{NSArray, NSBundle, NSMutableDictionary, NSNumber, NSString, NSURL, NSUUID};
 
 use crate::{
-    AppSource, AudioSettings, CaptureOptions, Depth, Error, Finished, Format, PeakAccumulator,
+    AppSource, AudioSettings, CaptureOptions, Depth, Error, Finished, Format, InputDevice, PeakAccumulator,
     Permission, Result, Target,
 };
 
@@ -56,19 +59,23 @@ const SYSTEM: AudioObjectID = kAudioObjectSystemObject as AudioObjectID;
 /// Seconds of audio the ring holds if the writer stalls (disk hiccup).
 const RING_SECONDS: f64 = 4.0;
 /// How often a running capture re-resolves its apps, so a browser tab that
-/// starts a new helper process mid-recording is still heard.
+/// starts a new helper process mid-recording is still heard, or looks for its
+/// microphone, which may have been unplugged.
 const FOLLOW_EVERY: Duration = Duration::from_millis(1500);
+/// The start of the id of every device Medio makes around a tap, which no
+/// microphone list shows.
+const OWN_DEVICE: &str = "medio-recorder-";
 
 fn check(status: i32, action: &'static str) -> Result<()> {
     if status == 0 { Ok(()) } else { Err(Error::new(action, status)) }
 }
 
 fn address(selector: u32) -> AudioObjectPropertyAddress {
-    AudioObjectPropertyAddress {
-        mSelector: selector,
-        mScope: kAudioObjectPropertyScopeGlobal,
-        mElement: kAudioObjectPropertyElementMain,
-    }
+    scoped(selector, kAudioObjectPropertyScopeGlobal)
+}
+
+fn scoped(selector: u32, scope: u32) -> AudioObjectPropertyAddress {
+    AudioObjectPropertyAddress { mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain }
 }
 
 /// Reads a fixed-size property.
@@ -76,7 +83,14 @@ fn address(selector: u32) -> AudioObjectPropertyAddress {
 /// # Safety
 /// `T` must be the property's documented type.
 unsafe fn get<T: Copy>(object: AudioObjectID, selector: u32, action: &'static str) -> Result<T> {
-    let mut addr = address(selector);
+    unsafe { get_in(object, address(selector), action) }
+}
+
+/// Reads a fixed-size property in a scope (an input device's streams, say).
+///
+/// # Safety
+/// `T` must be the property's documented type.
+unsafe fn get_in<T: Copy>(object: AudioObjectID, mut addr: AudioObjectPropertyAddress, action: &'static str) -> Result<T> {
     let mut size = size_of::<T>() as u32;
     let mut value = MaybeUninit::<T>::zeroed();
     let status = unsafe {
@@ -98,7 +112,18 @@ unsafe fn get<T: Copy>(object: AudioObjectID, selector: u32, action: &'static st
 /// # Safety
 /// `T` must be the property's documented element type.
 unsafe fn get_list<T: Copy>(object: AudioObjectID, selector: u32, action: &'static str) -> Result<Vec<T>> {
-    let mut addr = address(selector);
+    unsafe { get_list_in(object, address(selector), action) }
+}
+
+/// Reads an array property in a scope.
+///
+/// # Safety
+/// `T` must be the property's documented element type.
+unsafe fn get_list_in<T: Copy>(
+    object: AudioObjectID,
+    mut addr: AudioObjectPropertyAddress,
+    action: &'static str,
+) -> Result<Vec<T>> {
     let mut size = 0u32;
     check(
         unsafe {
@@ -311,6 +336,7 @@ fn tap_objects(target: &Target) -> Result<Vec<AudioObjectID>> {
                 Target::Apps(keys) => {
                     !is_own(process, owner.as_ref()) && owner.is_some_and(|o| keys.contains(&o.key))
                 }
+                Target::Microphone(_) => false,
             }
         })
         .map(|process| process.object)
@@ -331,21 +357,43 @@ fn tcc_symbol(name: &CStr) -> *mut c_void {
     if handle == 0 { ptr::null_mut() } else { unsafe { libc::dlsym(handle as *mut c_void, name.as_ptr()) } }
 }
 
-fn audio_capture_service() -> CFRetained<CFString> {
-    CFString::from_static_str("kTCCServiceAudioCapture")
-}
+const AUDIO_CAPTURE: &str = "kTCCServiceAudioCapture";
+const MICROPHONE: &str = "kTCCServiceMicrophone";
 
 /// Whether macOS lets Medio record system audio (System Settings → Privacy
 /// & Security → Screen & System Audio Recording). A denied tap records
 /// silence instead of failing, so this is checked up front.
 pub fn permission() -> Permission {
+    preflight(AUDIO_CAPTURE)
+}
+
+/// Shows the system prompt (once; later calls report the stored answer).
+/// `done` runs on an arbitrary thread. Returns false when the private API
+/// is unavailable, in which case the first recording prompts instead.
+pub fn request_permission(done: impl FnOnce(bool) + Send + 'static) -> bool {
+    request(AUDIO_CAPTURE, done)
+}
+
+/// Whether macOS lets Medio hear the microphone (System Settings → Privacy &
+/// Security → Microphone). A denied microphone records silence instead of
+/// failing, as a denied tap does.
+pub fn mic_permission() -> Permission {
+    preflight(MICROPHONE)
+}
+
+/// Asks for the microphone as [`request_permission`] asks for system audio.
+pub fn request_mic_permission(done: impl FnOnce(bool) + Send + 'static) -> bool {
+    request(MICROPHONE, done)
+}
+
+fn preflight(service: &'static str) -> Permission {
     type Preflight = unsafe extern "C" fn(*const CFString, *const c_void) -> libc::c_long;
     let symbol = tcc_symbol(c"TCCAccessPreflight");
     if symbol.is_null() {
         return Permission::Unknown;
     }
     let preflight = unsafe { std::mem::transmute::<*mut c_void, Preflight>(symbol) };
-    let service = audio_capture_service();
+    let service = CFString::from_static_str(service);
     match unsafe { preflight(CFRetained::as_ptr(&service).as_ptr(), ptr::null()) } {
         0 => Permission::Granted,
         1 => Permission::Denied,
@@ -353,10 +401,7 @@ pub fn permission() -> Permission {
     }
 }
 
-/// Shows the system prompt (once; later calls report the stored answer).
-/// `done` runs on an arbitrary thread. Returns false when the private API
-/// is unavailable, in which case the first recording prompts instead.
-pub fn request_permission(done: impl FnOnce(bool) + Send + 'static) -> bool {
+fn request(service: &'static str, done: impl FnOnce(bool) + Send + 'static) -> bool {
     type Request = unsafe extern "C" fn(*const CFString, *const c_void, *const block2::Block<dyn Fn(Bool)>);
     let symbol = tcc_symbol(c"TCCAccessRequest");
     if symbol.is_null() {
@@ -369,9 +414,76 @@ pub fn request_permission(done: impl FnOnce(bool) + Send + 'static) -> bool {
             done(granted.as_bool());
         }
     });
-    let service = audio_capture_service();
+    let service = CFString::from_static_str(service);
     unsafe { request(CFRetained::as_ptr(&service).as_ptr(), ptr::null(), &*block) };
     true
+}
+
+// ---------------------------------------------------------------------------
+// Inputs
+
+/// The Mac's input devices, in the order Core Audio has them: those with at
+/// least one input channel, not hidden, and not a device Medio made itself.
+pub fn list_inputs() -> Result<Vec<InputDevice>> {
+    let devices: Vec<AudioObjectID> =
+        unsafe { get_list(SYSTEM, kAudioHardwarePropertyDevices, "Listing microphones")? };
+    let default = default_input();
+    Ok(devices
+        .into_iter()
+        .filter_map(|device| {
+            let uid = get_string(device, kAudioDevicePropertyDeviceUID, "Reading a microphone").ok()?;
+            let hidden = unsafe { get::<u32>(device, kAudioDevicePropertyIsHidden, "Reading a microphone") }
+                .is_ok_and(|h| h != 0);
+            if uid.is_empty() || uid.starts_with(OWN_DEVICE) || hidden {
+                return None;
+            }
+            let channels = input_streams(device).ok()?.iter().map(|(_, format)| format.mChannelsPerFrame).sum();
+            if channels == 0 {
+                return None;
+            }
+            let name = get_string(device, kAudioObjectPropertyName, "Reading a microphone").unwrap_or_default();
+            let name = if name.is_empty() { uid.clone() } else { name };
+            Some(InputDevice { uid, name, channels, default: Some(device) == default })
+        })
+        .collect())
+}
+
+/// The Mac's input in System Settings › Sound, if it has one.
+fn default_input() -> Option<AudioObjectID> {
+    unsafe { get::<AudioObjectID>(SYSTEM, kAudioHardwarePropertyDefaultInputDevice, "Finding the microphone") }
+        .ok()
+        .filter(|&device| device != 0)
+}
+
+/// A device's input streams and the format each hands its IO callback.
+fn input_streams(device: AudioObjectID) -> Result<Vec<(AudioObjectID, AudioStreamBasicDescription)>> {
+    let streams: Vec<AudioObjectID> = unsafe {
+        get_list_in(device, scoped(kAudioDevicePropertyStreams, kAudioObjectPropertyScopeInput), "Reading a microphone")?
+    };
+    streams
+        .into_iter()
+        .map(|stream| {
+            let format = unsafe { get(stream, kAudioStreamPropertyVirtualFormat, "Reading the microphone format")? };
+            Ok((stream, format))
+        })
+        .collect()
+}
+
+/// The device a microphone target records: the one with `uid`, or the Mac's input now.
+fn find_input(uid: Option<&str>) -> Result<AudioObjectID> {
+    let missing = || Error::new("Finding the microphone", kAudioHardwareBadDeviceError);
+    let Some(uid) = uid else { return default_input().ok_or_else(missing) };
+    let devices: Vec<AudioObjectID> =
+        unsafe { get_list(SYSTEM, kAudioHardwarePropertyDevices, "Listing microphones")? };
+    devices
+        .into_iter()
+        .find(|&device| get_string(device, kAudioDevicePropertyDeviceUID, "Reading a microphone").is_ok_and(|u| u == uid))
+        .ok_or_else(missing)
+}
+
+/// Whether a device is still connected.
+fn alive(device: AudioObjectID) -> bool {
+    unsafe { get::<u32>(device, kAudioDevicePropertyDeviceIsAlive, "Reading the microphone") }.is_ok_and(|a| a != 0)
 }
 
 // ---------------------------------------------------------------------------
@@ -700,21 +812,25 @@ unsafe extern "C-unwind" fn io_proc(
             unsafe { std::slice::from_raw_parts(buffer.mData as *const f32, buffer.mDataByteSize as usize / 4) }
         }
     };
-    match buffers {
-        [] => {}
-        [single] => {
-            let data = samples(single);
-            let channels = single.mNumberChannels.max(1) as usize;
-            let frames = data.len() / channels;
-            let right = 1.min(channels - 1);
-            push(feed, frames, |frame, side| data[frame * channels + if side == 0 { 0 } else { right }]);
+    // The first two channels, wherever they are: in one interleaved buffer (a tap, most
+    // microphones and interfaces) or a buffer each. A device's only channel is heard on both sides.
+    let channel = |mut n: usize| -> Option<(&[f32], usize, usize)> {
+        for buffer in buffers {
+            let channels = buffer.mNumberChannels as usize;
+            if n < channels {
+                return Some((samples(buffer), n, channels));
+            }
+            n -= channels;
         }
-        [left, right, ..] => {
-            let (left, right) = (samples(left), samples(right));
-            let frames = left.len().min(right.len());
-            push(feed, frames, |frame, side| if side == 0 { left[frame] } else { right[frame] });
-        }
-    }
+        None
+    };
+    let Some(left) = channel(0) else { return 0 };
+    let right = channel(1).unwrap_or(left);
+    let frames = (left.0.len() / left.2).min(right.0.len() / right.2);
+    push(feed, frames, |frame, side| {
+        let (data, at, stride) = if side == 0 { left } else { right };
+        data[frame * stride + at]
+    });
     0
 }
 
@@ -734,9 +850,12 @@ fn push(feed: &mut Feed, frames: usize, sample: impl Fn(usize, usize) -> f32) {
 }
 
 /// HAL objects, torn down in reverse order of creation.
+#[derive(Default)]
 struct Hal {
     tap: AudioObjectID,
     device: AudioObjectID,
+    /// The device is the one Medio made around its tap, gone with it: a microphone is only let go.
+    aggregate: bool,
     proc_id: AudioDeviceIOProcID,
     running: bool,
     feed: *mut Feed,
@@ -753,10 +872,10 @@ impl Hal {
                 AudioDeviceDestroyIOProcID(self.device, self.proc_id);
                 self.proc_id = None;
             }
-            if self.device != 0 {
+            if self.device != 0 && self.aggregate {
                 AudioHardwareDestroyAggregateDevice(self.device);
-                self.device = 0;
             }
+            self.device = 0;
             if self.tap != 0 {
                 AudioHardwareDestroyProcessTap(self.tap);
                 self.tap = 0;
@@ -783,7 +902,9 @@ fn describe(target: &Target, objects: &[AudioObjectID], uuid: Option<&str>) -> R
             Target::EntireMac => {
                 CATapDescription::initStereoGlobalTapButExcludeProcesses(CATapDescription::alloc(), &processes)
             }
-            Target::Apps(_) => CATapDescription::initStereoMixdownOfProcesses(CATapDescription::alloc(), &processes),
+            Target::Apps(_) | Target::Microphone(_) => {
+                CATapDescription::initStereoMixdownOfProcesses(CATapDescription::alloc(), &processes)
+            }
         };
         description.setName(&NSString::from_str("Medio"));
         description.setPrivate(true);
@@ -801,7 +922,7 @@ fn create_device(tap_uid: &str) -> Result<AudioObjectID> {
     tap.insert(&*ns_key(kAudioSubTapDriftCompensationKey), &*NSNumber::numberWithBool(true));
     let taps = NSArray::from_retained_slice(&[tap]);
     let no_devices = NSArray::<AnyObject>::new();
-    let uid = NSUUID::UUID().UUIDString();
+    let uid = NSString::from_str(&format!("{OWN_DEVICE}{}", NSUUID::UUID().UUIDString()));
 
     // Tap only, no output sub-device: opening a Bluetooth headset as a
     // sub-device would drop it into call quality.
@@ -852,27 +973,58 @@ pub struct Capture {
 // IO thread and by `Hal::shutdown` after the IOProc is gone.
 unsafe impl Send for Capture {}
 
+/// Whether the IO callback can read a format: 32-bit float, which taps and
+/// nearly every input device hand it.
+fn is_float(format: &AudioStreamBasicDescription) -> bool {
+    format.mFormatID == kAudioFormatLinearPCM
+        && format.mBitsPerChannel == 32
+        && format.mFormatFlags & kAudioFormatFlagIsFloat != 0
+}
+
+/// Makes the tap for an entire-Mac or apps target and the device around it, returning the
+/// rate it delivers at and what keeps it pointed at its apps.
+fn open_tap(hal: &mut Hal, target: &Target) -> Result<(f64, Watch)> {
+    let objects = tap_objects(target)?;
+    let description = describe(target, &objects, None);
+    check(unsafe { AudioHardwareCreateProcessTap(Some(&description), &mut hal.tap) }, "Creating the audio tap")?;
+    let tap_uid = get_string(hal.tap, kAudioTapPropertyUID, "Reading the tap")?;
+    let format: AudioStreamBasicDescription = unsafe { get(hal.tap, kAudioTapPropertyFormat, "Reading the tap format")? };
+    if !is_float(&format) {
+        return Err(Error::new("Reading the tap format", -50));
+    }
+    let sample_rate = if format.mSampleRate > 0.0 { format.mSampleRate } else { 48_000.0 };
+    hal.device = create_device(&tap_uid)?;
+    hal.aggregate = true;
+    let follow = Follow { target: target.clone(), tap: hal.tap, uuid: tap_uid, objects };
+    Ok((sample_rate, Watch::Tap(follow)))
+}
+
+/// Finds a microphone target's device, returning the rate it delivers at.
+fn open_input(hal: &mut Hal, uid: Option<&str>) -> Result<(f64, Watch)> {
+    let device = find_input(uid)?;
+    let streams = input_streams(device)?;
+    let Some((_, first)) = streams.first() else {
+        return Err(Error::new("Finding the microphone", kAudioHardwareBadDeviceError));
+    };
+    if !streams.iter().all(|(_, format)| is_float(format)) {
+        return Err(Error::new("Reading the microphone format", -50));
+    }
+    let nominal = unsafe { get::<f64>(device, kAudioDevicePropertyNominalSampleRate, "Reading the microphone format") };
+    let sample_rate = match first.mSampleRate {
+        rate if rate > 0.0 => rate,
+        _ => nominal.ok().filter(|&rate| rate > 0.0).unwrap_or(48_000.0),
+    };
+    hal.device = device;
+    Ok((sample_rate, Watch::Device(device)))
+}
+
 impl Capture {
     pub fn start(options: CaptureOptions) -> Result<Capture> {
-        let objects = tap_objects(&options.target)?;
-        let description = describe(&options.target, &objects, None);
-        let mut hal = Hal { tap: 0, device: 0, proc_id: None, running: false, feed: ptr::null_mut() };
-        check(
-            unsafe { AudioHardwareCreateProcessTap(Some(&description), &mut hal.tap) },
-            "Creating the audio tap",
-        )?;
-        let tap_uid = get_string(hal.tap, kAudioTapPropertyUID, "Reading the tap")?;
-        let format: AudioStreamBasicDescription =
-            unsafe { get(hal.tap, kAudioTapPropertyFormat, "Reading the tap format")? };
-        // Taps deliver 32-bit float; the IO callback reads nothing else.
-        if format.mFormatID != kAudioFormatLinearPCM
-            || format.mBitsPerChannel != 32
-            || format.mFormatFlags & kAudioFormatFlagIsFloat == 0
-        {
-            return Err(Error::new("Reading the tap format", -50));
-        }
-        let sample_rate = if format.mSampleRate > 0.0 { format.mSampleRate } else { 48_000.0 };
-        hal.device = create_device(&tap_uid)?;
+        let mut hal = Hal::default();
+        let (sample_rate, watch) = match &options.target {
+            Target::Microphone(uid) => open_input(&mut hal, uid.as_deref())?,
+            target => open_tap(&mut hal, target)?,
+        };
 
         let file = FileWriter::create(&options.path, &options.audio, sample_rate)?;
         let file_rate = options.audio.file_rate(sample_rate);
@@ -887,12 +1039,11 @@ impl Capture {
         )?;
 
         let stop = Arc::new(AtomicBool::new(false));
-        let follow = Follow { target: options.target.clone(), tap: hal.tap, uuid: tap_uid, objects };
         let writer = {
             let (meters, stop) = (meters.clone(), stop.clone());
             std::thread::Builder::new()
                 .name("medio-writer".into())
-                .spawn(move || write_loop(consumer, file, sample_rate, &meters, &stop, follow))
+                .spawn(move || write_loop(consumer, file, sample_rate, &meters, &stop, watch))
                 .map_err(|_| Error::new("Starting the writer", -1))?
         };
         let mut capture = Capture {
@@ -915,7 +1066,7 @@ impl Capture {
         &self.path
     }
 
-    /// The rate the Mac plays at, which the tap delivers.
+    /// The rate the Mac plays at, which the tap delivers, or the microphone's.
     pub fn sample_rate(&self) -> f64 {
         self.sample_rate
     }
@@ -988,6 +1139,13 @@ impl Drop for Capture {
     }
 }
 
+/// What the writer looks after as it runs.
+enum Watch {
+    Tap(Follow),
+    /// A microphone, which may be unplugged mid-take: its callbacks just stop.
+    Device(AudioObjectID),
+}
+
 /// Keeps an app tap pointed at the app's current processes.
 struct Follow {
     target: Target,
@@ -1027,7 +1185,7 @@ fn write_loop(
     sample_rate: f64,
     meters: &Meters,
     stop: &AtomicBool,
-    mut follow: Follow,
+    mut watch: Watch,
 ) -> Result<()> {
     const CHUNK: usize = 8192 * 2;
     let mut scratch: Vec<f32> = Vec::with_capacity(CHUNK);
@@ -1076,7 +1234,16 @@ fn write_loop(
             break;
         }
         if last_follow.elapsed() >= FOLLOW_EVERY {
-            follow.refresh();
+            match &mut watch {
+                Watch::Tap(follow) => follow.refresh(),
+                Watch::Device(device) => {
+                    if !alive(*device) {
+                        // What came before is kept: the file is finished as Stop would.
+                        fail(Error::new("Hearing the microphone", kAudioHardwareBadDeviceError));
+                        break;
+                    }
+                }
+            }
             last_follow = Instant::now();
         }
         std::thread::sleep(Duration::from_millis(8));
@@ -1106,6 +1273,14 @@ mod tests {
         // Enumerating process objects needs no TCC grant.
         let apps = list_apps().expect("list apps");
         assert!(apps.iter().all(|app| !app.name.is_empty()));
+    }
+
+    #[test]
+    fn listing_inputs_works_without_permission() {
+        // Listing devices needs no microphone grant; a Mac without one lists none.
+        let inputs = list_inputs().expect("list inputs");
+        assert!(inputs.iter().all(|input| !input.uid.starts_with(OWN_DEVICE) && input.channels > 0));
+        assert!(inputs.iter().filter(|input| input.default).count() <= 1);
     }
 
     #[test]

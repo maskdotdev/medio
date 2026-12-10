@@ -16,8 +16,11 @@ pub struct Recording {
     pub id: String,
     pub title: String,
     pub path: PathBuf,
-    /// "Entire Mac", "Safari", "Safari + Music".
+    /// "Entire Mac", "Safari", "Safari + Music", or a microphone's name.
     pub source: String,
+    /// Recorded from a microphone, which `source` names.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mic: bool,
     /// App bundles recorded, for their icons. Empty for the whole Mac.
     #[serde(default)]
     pub apps: Vec<PathBuf>,
